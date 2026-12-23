@@ -1,0 +1,260 @@
+use super::*;
+use loupers_core::{
+    catalog::{ext, visible},
+    xmp::editable,
+};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+pub struct Monitor {
+    watch: RecommendedWatcher,
+    rx: mpsc::Receiver<Vec<PathBuf>>,
+    queued: HashMap<PathBuf, Instant>,
+    roots: HashSet<PathBuf>,
+}
+impl Monitor {
+    pub fn new(wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let watch = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+            if let Ok(e) = e {
+                if !matches!(e.kind, EventKind::Access(_)) {
+                    let _ = tx.send(e.paths);
+                    wake()
+                }
+            }
+        })?;
+        Ok(Self {
+            watch,
+            rx,
+            queued: HashMap::new(),
+            roots: HashSet::new(),
+        })
+    }
+    pub fn add(&mut self, p: &Path) -> notify::Result<()> {
+        self.watch.watch(p, RecursiveMode::Recursive)?;
+        self.roots.insert(p.into());
+        Ok(())
+    }
+    pub fn remove(&mut self, p: &Path) {
+        self.roots.remove(p);
+        self.queued.retain(|k, _| !k.starts_with(p));
+        let _ = self.watch.unwatch(p);
+    }
+    pub fn poll(&mut self) -> (Vec<PathBuf>, Option<Duration>) {
+        let now = Instant::now();
+        for paths in self.rx.try_iter() {
+            for p in paths {
+                if !visible(&p) || !self.roots.iter().any(|r| p.starts_with(r)) {
+                    continue;
+                }
+                let delay = if matches!(ext(&p).as_str(), "xmp" | "acr") {
+                    800
+                } else {
+                    300
+                };
+                self.queued.insert(p, now + Duration::from_millis(delay));
+            }
+        }
+        let mut out = vec![];
+        self.queued.retain(|p, t| {
+            if *t <= now {
+                out.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (out, self.queued.values().min().map(|t| *t - now))
+    }
+}
+#[cfg(not(target_os = "macos"))]
+mod fallback {
+    use super::*;
+    pub fn pick() -> Option<PathBuf> {
+        None
+    }
+    pub fn trash(_: &Path) -> Result<PathBuf, String> {
+        Err("Reversible trash requires macOS".into())
+    }
+    pub fn restore(_: &Path, _: &Path) -> Result<(), String> {
+        Err("Restore requires macOS".into())
+    }
+    impl Thumbnail for Host {
+        fn scaled(&self, _: &Path, _: u32) -> Result<DecodedImage, String> {
+            Err("Use portable decoder".into())
+        }
+    }
+    impl Embedded for Host {
+        fn read_native(&self, _: &Path) -> Result<Marks, String> {
+            Err("ImageIO unavailable".into())
+        }
+        fn copy_native(&self, _: &Path, _: &Path, _: &Marks, _: &str) -> Result<(), String> {
+            Err("Lossless metadata copy unavailable on this platform".into())
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+use super::mac as native;
+#[cfg(not(target_os = "macos"))]
+use fallback as native;
+pub use native::pick;
+#[derive(Default)]
+pub struct Batch(Vec<(PathBuf, PathBuf)>);
+impl Batch {
+    pub fn restore(&mut self) -> Result<(), String> {
+        for (_, dst) in &self.0 {
+            editable(dst)?;
+            if dst.try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("Name already taken: {}", dst.display()));
+            }
+        }
+        while let Some((src, dst)) = self.0.last() {
+            native::restore(src, dst)?;
+            self.0.pop();
+        }
+        Ok(())
+    }
+}
+pub fn trash(paths: Vec<PathBuf>) -> Result<Batch, String> {
+    let mut unique = HashSet::new();
+    for p in &paths {
+        editable(p)?;
+        if !p.is_file() {
+            return Err(format!("Missing {}", p.display()));
+        }
+    }
+    let mut batch = Batch::default();
+    for p in paths {
+        if unique.insert(p.clone()) {
+            match native::trash(&p) {
+                Ok(t) => batch.0.push((t, p)),
+                Err(e) => {
+                    batch
+                        .restore()
+                        .map_err(|s| format!("{e}. Rollback failed: {s}"))?;
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(batch)
+}
+pub fn editors() -> Vec<String> {
+    #[cfg(not(target_os = "macos"))]
+    let apps = vec![];
+    #[cfg(target_os = "macos")]
+    let mut apps = vec![];
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Applications"))
+        }
+        for root in dirs {
+            for item in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                let p = item.path();
+                let name = item.file_name().to_string_lossy().to_lowercase();
+                if [
+                    "lightroom",
+                    "photoshop",
+                    "capture one",
+                    "darktable",
+                    "affinity",
+                    "pixelmator",
+                    "preview",
+                    "rawtherapee",
+                    "gimp",
+                    "luminar",
+                    "dxo",
+                ]
+                .iter()
+                .any(|s| name.contains(s))
+                {
+                    if ext(&p) == "app" {
+                        apps.push(p.display().to_string())
+                    } else {
+                        for c in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                            if ext(&c.path()) == "app" {
+                                apps.push(c.path().display().to_string())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        apps.sort();
+        apps.dedup();
+    }
+    apps
+}
+pub fn open(paths: &[PathBuf], editor: Option<&str>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if let Some(id) = editor {
+            cmd.arg("-a").arg(id);
+        }
+        let status = cmd
+            .arg("--")
+            .args(paths)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Cannot open editor".into());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = editor;
+        for path in paths {
+            std::process::Command::new(if cfg!(windows) {
+                "explorer.exe"
+            } else {
+                "xdg-open"
+            })
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().canonicalize().unwrap();
+    let mut watch = Monitor::new(|| {}).unwrap();
+    watch.add(&p).unwrap();
+    let f = p.join("new.jpg");
+    std::fs::write(&f, b"x").unwrap();
+    let wait = |watch: &mut Monitor, file: &Path| {
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(60));
+            if watch.poll().0.iter().any(|p| p == file) {
+                return;
+            }
+        }
+        panic!("watch failed: {file:?}")
+    };
+    wait(&mut watch, &f);
+    let x = p.join("a.xmp");
+    std::fs::write(&x, b"x").unwrap();
+    wait(&mut watch, &x);
+    std::fs::write(&x, b"y").unwrap();
+    wait(&mut watch, &x);
+    std::fs::remove_file(&f).unwrap();
+    wait(&mut watch, &f);
+    watch.remove(&p);
+    std::fs::write(&f, b"x").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(watch.poll().0.is_empty())
+}

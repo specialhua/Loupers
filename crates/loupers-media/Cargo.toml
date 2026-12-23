@@ -1,0 +1,13 @@
+[package]
+name="loupers-media"
+version="0.1.0"
+edition="2021"
+[dependencies]
+loupers-core={path="../loupers-core"}
+image={version="0.25",default-features=false,features=["jpeg","png","tiff"]}
+jpeg-decoder={version="0.3",default-features=false}
+lru="0.16"
+kamadak-exif="0.6"
+
+[build-dependencies]
+cc={version="1",features=["parallel"]}

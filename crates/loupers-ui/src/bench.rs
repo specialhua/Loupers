@@ -1,0 +1,204 @@
+use super::*;
+use loupers_platform::usage;
+use serde_json::{json, Value};
+use std::time::Duration;
+pub fn percentile(mut v: Vec<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.;
+    }
+    v.sort_by(f64::total_cmp);
+    v[(v.len() as f64 * p).ceil() as usize - 1]
+}
+enum Phase {
+    First,
+    Settle,
+    Scroll,
+    Quiet,
+    Idle(Instant, f64),
+    Switch,
+    Done,
+}
+pub struct Bench {
+    launch: f64,
+    out: PathBuf,
+    phase: Phase,
+    pub offset: f32,
+    frames: Vec<f64>,
+    updates: Vec<f64>,
+    render: Vec<f64>,
+    sleep: f64,
+    result: Value,
+    idle_frames: u32,
+}
+impl Bench {
+    pub fn new(launch: f64, entered: f64, out: PathBuf) -> Self {
+        Self {
+            launch,
+            out,
+            phase: Phase::First,
+            offset: 0.,
+            frames: vec![],
+            updates: vec![],
+            render: vec![],
+            sleep: 0.,
+            result: json!({"to_main_ms":(entered-launch)*1000.,"to_app_ms":(epoch()-launch)*1000.}),
+            idle_frames: 0,
+        }
+    }
+    pub fn render_time(&mut self, previous: Option<f32>, paced: f64) {
+        if matches!(self.phase, Phase::Scroll) {
+            if let Some(t) = previous {
+                self.render.push(((t as f64 - self.sleep) * 1000.).max(0.))
+            }
+        }
+        self.sleep = paced
+    }
+    pub fn pace(&self, last: Instant) {
+        // Occluded Metal windows can submit without blocking on presentation.
+        // Pace sub-8ms callbacks to avoid jumping over rows. Count actual wall time.
+        if matches!(self.phase, Phase::Scroll) && last.elapsed() < Duration::from_millis(8) {
+            let remain = Duration::from_nanos(16_666_667).saturating_sub(last.elapsed());
+            if !remain.is_zero() {
+                std::thread::sleep(remain);
+            }
+        }
+    }
+    pub fn tick(&mut self, ctx: &Context, a: &mut App, now: Instant, dt: f64, end: bool) {
+        let q = a.pool.queue.counts();
+        let settled = a.pending.is_empty() && q.active == 0;
+        let scans_done = a.lib.meta_busy.load(Ordering::Acquire) == 0
+            && a.lib.index_busy.load(Ordering::Acquire) == 0;
+        let r = &mut self.result;
+        if !settled && a.pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(30))
+        }
+        match self.phase {
+            Phase::First => {
+                r["first_update_ms"] = json!((epoch() - self.launch) * 1000.);
+                self.phase = Phase::Settle;
+                ctx.request_repaint()
+            }
+            Phase::Settle => {
+                if r.get("first_frame_ms").is_none() {
+                    r["first_frame_ms"] = json!((epoch() - self.launch) * 1000.);
+                    r["paired"] =
+                        json!(a.files.iter().filter(|p| !p.companions.is_empty()).count());
+                    r["photos"] = json!(a.files.len());
+                    r["backend"] = json!(if cfg!(feature = "backend-wgpu") {
+                        "wgpu"
+                    } else {
+                        "glow"
+                    });
+                }
+                if settled {
+                    self.phase = Phase::Scroll;
+                    self.offset = 48.;
+                    ctx.request_repaint()
+                }
+            }
+            Phase::Scroll => {
+                self.frames.push(dt);
+                self.updates.push(now.elapsed().as_secs_f64() * 1000.);
+                if end {
+                    self.phase = Phase::Quiet
+                } else {
+                    self.offset += 48.
+                }
+                ctx.request_repaint()
+            }
+            Phase::Quiet => {
+                if settled && scans_done {
+                    r["exif_count"] = json!(a
+                        .files
+                        .iter()
+                        .filter(|p| !p.info.camera.trim().is_empty())
+                        .count());
+                    r["capture_count"] =
+                        json!(a.files.iter().filter(|p| !p.info.date.is_empty()).count());
+                    r["indexed"] = json!(a.lib.index.len());
+                    r["errors_a"] = json!(a.failed.len());
+                    r["scroll_peak_rss"] = json!(usage().1);
+                    self.phase = Phase::Idle(now, usage().0);
+                    let timer = ctx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(10));
+                        timer.request_repaint()
+                    });
+                }
+            }
+            Phase::Idle(t, cpu) => {
+                let elapsed = now - t;
+                if elapsed < Duration::from_secs(10) {
+                    self.idle_frames += 1;
+                    if !ctx.input(|i| i.events.is_empty()) {
+                        let count = r["input_updates"].as_u64().unwrap_or(0);
+                        r["input_updates"] = json!(count + 1);
+                        // Start a fresh idle window when the user moves the mouse.
+                        self.phase = Phase::Idle(now, usage().0);
+                        self.idle_frames = 0;
+                    }
+                    if let Phase::Idle(start, _) = self.phase {
+                        ctx.request_repaint_after(
+                            Duration::from_millis(10050).saturating_sub(now - start),
+                        );
+                    }
+                    return;
+                }
+                r["idle_seconds"] = json!(elapsed.as_secs_f64());
+                r["idle_cpu_pct"] = json!((usage().0 - cpu) * 100. / elapsed.as_secs_f64());
+                r["idle_updates"] = json!(self.idle_frames);
+                r["before"] = snapshot(a);
+                // Simulate returning to the top and immediately changing folders mid-flight.
+                a.invalidate();
+                for i in 0..a.files.len().min(96) {
+                    a.request(ctx, i, THUMB, Priority::Visible)
+                }
+                let begin = Instant::now();
+                a.switch(1);
+                r["switch_ms"] = json!(begin.elapsed().as_secs_f64() * 1000.);
+                r["after"] = snapshot(a);
+                self.offset = 0.;
+                self.phase = Phase::Switch;
+                ctx.request_repaint()
+            }
+            Phase::Switch => {
+                if settled && scans_done {
+                    r["settled_b"] = snapshot(a);
+                    r["errors_b"] = json!(a.failed.len());
+                    r["paired_b"] =
+                        json!(a.files.iter().filter(|p| !p.companions.is_empty()).count());
+                    r["photos_b"] = json!(a.files.len());
+                    r["peak_rss"] = json!(usage().1);
+                    r["texture_peak"] = json!(a.textures.peak);
+                    r["texture_cap"] = json!(textures::CAP);
+                    for (k, p) in [("p50", 0.50), ("p95", 0.95), ("p99", 0.99)] {
+                        r[k] = json!(percentile(self.frames.clone(), p));
+                        r[format!("cpu_render_{k}")] = json!(percentile(self.render.clone(), p));
+                        r[format!("update_{k}")] = json!(percentile(self.updates.clone(), p));
+                    }
+                    r["dropped"] = json!(self.frames.iter().filter(|t| **t > 33.3).count());
+                    r["cpu_render_ms"] = json!(self.render);
+                    r["updates_ms"] = json!(self.updates);
+                    r["frames_ms"] = json!(self.frames);
+                    std::fs::write(&self.out, serde_json::to_vec_pretty(r).unwrap()).unwrap();
+                    self.phase = Phase::Done;
+                    ctx.send_viewport_cmd(ViewportCommand::Close)
+                }
+            }
+            Phase::Done => (),
+        }
+    }
+}
+fn snapshot(a: &App) -> Value {
+    let q = a.pool.queue.counts();
+    json!({
+        "rss":Host.process_rss_bytes(),
+        "ram":a.ram.stats().bytes_used,
+        "gpu":a.textures.bytes,
+        "submitted":q.submitted,
+        "completed":q.completed,
+        "cancelled_before_decode":q.cancelled_before_decode,
+        "discarded_stale":q.discarded_stale,
+        "active":q.active
+    })
+}

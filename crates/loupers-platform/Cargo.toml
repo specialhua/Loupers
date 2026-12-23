@@ -1,0 +1,13 @@
+[package]
+name="loupers-platform"
+version="0.1.0"
+edition="2021"
+[dependencies]
+loupers-core={path="../loupers-core"}
+libc="0.2"
+
+notify="8"
+[dev-dependencies]
+tempfile="3"
+[build-dependencies]
+cc="1"
