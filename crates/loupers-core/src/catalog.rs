@@ -71,6 +71,7 @@ pub struct Photo {
     pub raw: bool,
     pub video: bool,
     pub size: u64,
+    pub companion_size: u64,
     pub modified: Option<SystemTime>,
     pub info: Info,
     pub marks: Marks,
@@ -140,7 +141,13 @@ pub fn scan(dir: &Path) -> std::io::Result<Vec<Photo>> {
         };
         companions.sort();
         let Ok(m) = path.metadata() else { continue };
+        let companion_size = companions
+            .iter()
+            .filter_map(|p| p.metadata().ok())
+            .map(|m| m.len())
+            .sum();
         out.push(Photo {
+            companion_size,
             path,
             companions,
             raw,
@@ -275,4 +282,28 @@ fn pairs_and_filter() {
     assert_eq!(s.ids.len(), 3);
     s.click(&[2, 1, 0], 1, true, false);
     assert_eq!(s.ids.len(), 2);
+}
+
+/// Local EXIF wall time for comparing frames from the same camera clock.
+pub fn capture_seconds(date: &str) -> Option<i64> {
+    let mut fields = date
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    let y = fields.next()?.parse().ok()?;
+    let mut next = || fields.next()?.parse::<u8>().ok();
+    let date = time::Date::from_calendar_date(y, next()?.try_into().ok()?, next()?).ok()?;
+    Some(
+        date.with_hms(next()?, next()?, next()?)
+            .ok()?
+            .assume_utc()
+            .unix_timestamp(),
+    )
+}
+#[test]
+fn burst_across_midnight() {
+    assert_eq!(
+        capture_seconds("2024-03-01 00:00:01").unwrap()
+            - capture_seconds("2024:02:29 23:59:59").unwrap(),
+        2
+    );
 }

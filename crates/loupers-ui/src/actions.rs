@@ -1,6 +1,11 @@
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Review,
+    Keep,
+    Prev,
+    Next,
+    EscapeReview,
     Rate(i8),
     Label(Option<usize>),
     Reject,
@@ -44,6 +49,11 @@ fn binding(k: KeyCode, m: Modifiers, cols: usize) -> Option<Action> {
         return (k == X).then_some(FilterRejected);
     }
     Some(match k {
+        R => Review,
+        K => Keep,
+        OpenBracket => Prev,
+        CloseBracket => Next,
+        Escape => EscapeReview,
         ArrowUp => Move(-(cols as isize)),
         ArrowDown => Move(cols as isize),
         ArrowLeft => Move(-1),
@@ -88,18 +98,63 @@ impl App {
         }
     }
     pub fn select(&mut self, i: usize, m: Modifiers) {
+        self.review.hover = None;
         self.selection.click(&self.order, i, m.command, m.shift);
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
         self.ctx.request_repaint()
     }
     pub fn act(&mut self, action: Action) {
-        let mut targets: Vec<usize> = self
+        if self.review.open
+            && !matches!(
+                action,
+                Rate(_) | Label(_) | Reject | Zoom | Review | Prev | Next | Keep | EscapeReview
+            )
+        {
+            return;
+        }
+        match action {
+            Review => return self.toggle_review(),
+            EscapeReview if self.review.open => return self.toggle_review(),
+            Prev | Next if self.review.open => {
+                return self.group_step(if action == Prev { -1 } else { 1 })
+            }
+            Keep if self.review.open => {
+                let focus = self.selection.focus;
+                let targets = self
+                    .review
+                    .group()
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.files[i].rejected == (Some(i) == focus))
+                    .collect();
+                return self.apply_action(Reject, targets);
+            }
+            Keep | Prev | Next | EscapeReview => return,
+            _ => {}
+        }
+        let hover = self.review.hover.filter(|i| self.tiles().contains(i));
+        let tile = hover.or_else(|| self.review.open.then_some(self.selection.focus).flatten());
+        if action == Zoom && !self.tiles().is_empty() {
+            if let Some(i) = tile.or(self.selection.focus) {
+                self.review.zoom(i)
+            }
+            return;
+        }
+        let targets: Vec<usize> = self
             .order
             .iter()
             .filter(|i| self.selection.ids.contains(i))
             .copied()
             .collect();
+        let targets = if matches!(action, Rate(_) | Label(_) | Reject) {
+            tile.map(|i| vec![i]).unwrap_or(targets)
+        } else {
+            targets
+        };
+        self.apply_action(action, targets)
+    }
+    fn apply_action(&mut self, action: Action, mut targets: Vec<usize>) {
         if self.read_only
             && matches!(
                 action,
@@ -110,6 +165,7 @@ impl App {
             return;
         }
         match action {
+            Keep | Prev | Next | Review | EscapeReview => unreachable!(),
             Move(delta) => {
                 if self.order.is_empty() {
                     return;

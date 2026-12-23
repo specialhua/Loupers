@@ -70,6 +70,9 @@ pub struct Counts {
     pub cancelled_before_decode: u64,
     pub discarded_stale: u64,
     pub active: usize,
+    pub full_active: usize,
+    pub full_peak: usize,
+    pub full_started: u64,
 }
 #[derive(Default)]
 struct State {
@@ -109,7 +112,21 @@ impl Scheduler {
             if s.closed {
                 return None;
             }
-            if let Some(j) = s.jobs.pop() {
+            // The scheduler mutex also owns a single FullRes permit. Waiting
+            // detail jobs remain in the heap, so viewport pruning can cancel them.
+            let mut waiting = vec![];
+            while s.counts.full_active != 0
+                && s.jobs.peek().is_some_and(|j| j.tier == DecodeTier::FullRes)
+            {
+                waiting.push(s.jobs.pop().unwrap());
+            }
+            let next = s.jobs.pop();
+            s.jobs.extend(waiting);
+            if let Some(j) = next {
+                if j.tier == DecodeTier::FullRes {
+                    s.counts.full_active += 1;
+                    s.counts.full_peak = s.counts.full_peak.max(s.counts.full_active);
+                }
                 s.counts.active += 1;
                 return Some(j);
             }
@@ -118,9 +135,16 @@ impl Scheduler {
     }
     pub fn begin(&self, j: &Job) -> bool {
         let mut s = self.state.lock().unwrap();
-        if j.generation == self.generation() {
+        if j.generation == self.generation() && !s.closed {
+            if j.tier == DecodeTier::FullRes {
+                s.counts.full_started += 1;
+            }
             true
         } else {
+            if j.tier == DecodeTier::FullRes {
+                s.counts.full_active -= 1;
+                self.ready.notify_all();
+            }
             s.counts.active -= 1;
             s.counts.cancelled_before_decode += 1;
             false
@@ -129,6 +153,10 @@ impl Scheduler {
     pub fn finish(&self, j: &Job) -> bool {
         let mut s = self.state.lock().unwrap();
         s.counts.active -= 1;
+        if j.tier == DecodeTier::FullRes {
+            s.counts.full_active -= 1;
+            self.ready.notify_all();
+        }
         if j.generation == self.generation() {
             s.counts.completed += 1;
             true
@@ -250,4 +278,6 @@ fn viewport_overlap() {
     assert!(q.accept(&running));
     assert_eq!(q.counts().submitted, 6)
 }
+pub mod archive;
+pub mod burst;
 pub mod xmp;

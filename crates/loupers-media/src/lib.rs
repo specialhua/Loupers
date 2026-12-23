@@ -12,7 +12,97 @@ use std::{
     thread,
 };
 pub struct Decoder;
-thread_local! {static RAW:raw::Raw=raw::Raw::new();}
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+static FULL_GATE: Mutex<()> = Mutex::new(());
+static RAW_GATE: Mutex<()> = Mutex::new(());
+fn sensor(p: &Path, half: bool) -> Result<DynamicImage, String> {
+    let _permit = RAW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Never retain a native heap on a dormant pool thread.
+    raw::Raw::new().decode(p, half)
+}
+fn high_res(p: &Path) -> Option<DynamicImage> {
+    let (data, o) = extract::embedded(p).ok()?;
+    let data = data?;
+    let reader = || ImageReader::with_format(std::io::Cursor::new(&data), image::ImageFormat::Jpeg);
+    let (w, h) = reader().into_dimensions().ok()?;
+    if w.max(h) < 1920 {
+        return None;
+    }
+    // Decode straight into a single RGBA surface. zune is also the image
+    // crate's JPEG backend, but going through RGB allocates another full frame.
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let pixels = w as u64 * h as u64;
+    if pixels > 100_000_000 {
+        return None;
+    }
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options);
+    decoder.decode_headers().ok()?;
+    if decoder.output_buffer_size() != Some(pixels as usize * 4) {
+        return decode(reader(), o).ok();
+    }
+    let mut out = vec![0; pixels as usize * 4];
+    if decoder.decode_into(&mut out).is_err() {
+        drop(out);
+        return decode(reader(), o).ok();
+    }
+    let rotation =
+        Orientation::from_exif(o).or_else(|| reader().into_decoder().ok()?.orientation().ok());
+    let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, out)?);
+    if let Some(rotation) = rotation {
+        img.apply_orientation(rotation)
+    }
+    Some(img)
+}
+fn detail(
+    p: &Path,
+    platform: Option<&dyn Thumbnail>,
+    demosaic: bool,
+    embedded_count: Option<&AtomicU64>,
+) -> Result<DecodedImage, String> {
+    let _permit = FULL_GATE.lock().unwrap_or_else(|e| e.into_inner());
+
+    let ext = catalog::ext(p);
+    if catalog::RAW.contains(&ext.as_str()) {
+        if !demosaic {
+            if let Some(img) = high_res(p) {
+                if let Some(counter) = embedded_count {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(rgba(img));
+            }
+            for suffix in ["JPG", "jpg", "JPEG", "jpeg"] {
+                let pair = p.with_extension(suffix);
+                if !pair.is_file() || pair.is_symlink() {
+                    continue;
+                }
+                if let Some(host) = platform {
+                    if let Ok(img) = host.scaled(&pair, 0) {
+                        if img.width.max(img.height) >= 1920 {
+                            return Ok(img);
+                        }
+                    }
+                }
+                if let Ok(img) = load_mode(&pair, None, true) {
+                    if img.width.max(img.height) >= 1920 {
+                        return Ok(img);
+                    }
+                }
+            }
+        }
+        return sensor(p, !demosaic).map(rgba);
+    }
+    if let Some(host) = platform {
+        if let Ok(img) = host.scaled(p, 0) {
+            return Ok(img);
+        }
+    }
+    load_mode(p, None, true)
+}
 fn decode<R: std::io::BufRead + std::io::Seek>(
     r: ImageReader<R>,
     orientation: u8,
@@ -58,7 +148,7 @@ fn load_mode(p: &Path, dim: Option<u32>, half: bool) -> Result<DecodedImage, Str
         }
         decode(ImageReader::open(p).map_err(|e| e.to_string())?, 0).map_err(|e| e.to_string())?
     } else {
-        RAW.with(|r| r.decode(p, half || dim.is_some()))?
+        sensor(p, half || dim.is_some())?
     };
     if let Some(n) = dim {
         if n == 0 {
@@ -85,11 +175,12 @@ impl MediaDecoder for Decoder {
         load(p, Some(n))
     }
     fn decode_full_res(&self, p: &Path) -> Result<DecodedImage, String> {
-        load(p, None)
+        detail(p, None, false, None)
     }
 }
 pub type Output = (Job, Result<DecodedImage, String>);
 pub struct Pool {
+    pub embedded_full: Arc<AtomicU64>,
     pub queue: Arc<Scheduler>,
     pub rx: mpsc::Receiver<Output>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -102,13 +193,15 @@ impl Pool {
         count: usize,
         wake: impl Fn() + Send + Sync + 'static,
         platform: Option<Arc<dyn Thumbnail>>,
-        half: bool,
+        demosaic: bool,
     ) -> Self {
         let wake = Arc::new(wake);
         let queue = Arc::new(Scheduler::default());
         let (tx, rx) = mpsc::sync_channel(8);
+        let embedded_full = Arc::<AtomicU64>::default();
         let threads = (0..count.clamp(1, 16))
             .map(|_| {
+                let embedded = embedded_full.clone();
                 let platform = platform.clone();
                 let (q, tx, wake) = (queue.clone(), tx.clone(), wake.clone());
                 thread::spawn(move || {
@@ -123,35 +216,40 @@ impl Pool {
                             DecodeTier::FullRes => 0,
                         };
                         let ext = catalog::ext(&j.path);
-                        let r = if n == 256 {
-                            fast::small(&j.path).map(|im| {
-                                rgba(if im.width().max(im.height()) > 256 {
-                                    im.thumbnail(256, 256)
-                                } else {
-                                    im
-                                })
-                            })
+                        let r = if n == 0 {
+                            detail(&j.path, platform.as_deref(), demosaic, Some(&embedded))
                         } else {
-                            None
-                        }
-                        .map(Ok)
-                        .unwrap_or_else(|| {
-                            if ext == "raf" && n > 0 {
-                                if let Some(im) = fast::file(&j.path, n) {
-                                    return Ok(rgba(im.thumbnail(n, n)));
-                                }
+                            if n == 256 {
+                                fast::small(&j.path).map(|im| {
+                                    rgba(if im.width().max(im.height()) > 256 {
+                                        im.thumbnail(256, 256)
+                                    } else {
+                                        im
+                                    })
+                                })
+                            } else {
+                                None
                             }
-                            if let Some(ref platform) = platform {
-                                if (!catalog::RAW.contains(&ext.as_str()) || n > 0 && ext != "dng")
-                                    && !matches!(ext.as_str(), "tif" | "tiff")
-                                {
-                                    if let Ok(img) = platform.scaled(&j.path, n) {
-                                        return Ok(img);
+                            .map(Ok)
+                            .unwrap_or_else(|| {
+                                if ext == "raf" && n > 0 {
+                                    if let Some(im) = fast::file(&j.path, n) {
+                                        return Ok(rgba(im.thumbnail(n, n)));
                                     }
                                 }
-                            }
-                            load_mode(&j.path, (n > 0).then_some(n), half)
-                        });
+                                if let Some(ref platform) = platform {
+                                    if (!catalog::RAW.contains(&ext.as_str())
+                                        || n > 0 && ext != "dng")
+                                        && !matches!(ext.as_str(), "tif" | "tiff")
+                                    {
+                                        if let Ok(img) = platform.scaled(&j.path, n) {
+                                            return Ok(img);
+                                        }
+                                    }
+                                }
+                                load_mode(&j.path, Some(n), true)
+                            })
+                        };
                         if q.finish(&j) {
                             if tx.send((j, r)).is_err() {
                                 break;
@@ -162,7 +260,12 @@ impl Pool {
                 })
             })
             .collect();
-        Self { queue, rx, threads }
+        Self {
+            queue,
+            rx,
+            threads,
+            embedded_full,
+        }
     }
 }
 impl Drop for Pool {
@@ -174,3 +277,4 @@ impl Drop for Pool {
         }
     }
 }
+pub mod similar;

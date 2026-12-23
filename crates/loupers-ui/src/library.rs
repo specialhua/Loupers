@@ -1,14 +1,32 @@
 use super::*;
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub copy: archive::Options,
     pub language: LangSetting,
     pub label_set: LabelSet,
     pub persist_reject: bool,
     pub roots: Vec<PathBuf>,
     pub last: PathBuf,
+    #[serde(rename = "strip")]
     pub compact: bool,
+    pub columns: usize,
     pub editor: Option<String>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            copy: Default::default(),
+            language: Default::default(),
+            label_set: Default::default(),
+            persist_reject: false,
+            roots: vec![],
+            last: Default::default(),
+            compact: true,
+            columns: 0,
+            editor: None,
+        }
+    }
 }
 fn config() -> Option<PathBuf> {
     let root = if cfg!(windows) {
@@ -71,7 +89,7 @@ impl Library {
         let mut watcher = if auto {
             None
         } else {
-            loupers_platform::Monitor::new(move || c.request_repaint()).ok()
+            loupers_platform::Monitor::new(move || ready(&c)).ok()
         };
         if let Some(w) = &mut watcher {
             for p in roots {
@@ -132,7 +150,7 @@ impl Library {
             batch.sort();
             let _ = tx.send(Message::Index(n, batch));
             let _ = busy.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed);
-            ctx.request_repaint();
+            ready(&ctx);
         });
     }
     pub fn metadata(&self, ctx: &Context, photos: &[Photo], only: Option<&HashSet<usize>>) {
@@ -172,11 +190,11 @@ impl Library {
                     return;
                 }
                 if i % 24 == 0 {
-                    c.request_repaint()
+                    ready(&c)
                 }
             }
             let _ = busy.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed);
-            c.request_repaint();
+            ready(&c);
         });
     }
     pub fn apply(&mut self, photos: &mut [Photo]) -> bool {

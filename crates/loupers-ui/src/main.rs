@@ -4,7 +4,14 @@
 ))]
 compile_error!("select exactly one renderer");
 mod bench;
+/// A nonzero delay requests a single pass in egui 0.31. Immediate requests
+/// always schedule a second pass, unnecessary for data that's already ready.
+fn ready(ctx: &Context) {
+    ctx.request_repaint_after(std::time::Duration::from_millis(1))
+}
+
 mod textures;
+mod zoom;
 use eframe::egui::*;
 use loupers_core::*;
 use loupers_media::{cache::Ram, Pool};
@@ -29,18 +36,24 @@ fn main() -> eframe::Result {
     let mut out = None;
     let mut auto = false;
     let mut workers = 4;
-    let mut half = false;
+    let mut demosaic = false;
+    let mut zoom_test = false;
     let mut read_only = false;
     while let Some(flag) = args.next() {
         match flag.to_str().unwrap_or_default() {
             "--folder" | "--folder-b" => dirs.push(PathBuf::from(args.next().expect("folder"))),
-            "--half-size" => half = true,
+            "--half-size" => demosaic = false,
+            "--full-demosaic" => demosaic = true,
+            "--bench-zoom" => {
+                auto = true;
+                zoom_test = true
+            }
             "--read-only" => read_only = true,
             "--bench-scroll" => auto = true,
             "--bench-out" => out = Some(PathBuf::from(args.next().expect("json path"))),
             "--workers" => workers = args.next().unwrap().to_str().unwrap().parse().unwrap(),
             _ => panic!(
-                "--folder DIR [--folder-b DIR] [--workers 4] [--bench-scroll --bench-out FILE]"
+                "--folder DIR [--folder-b DIR] [--workers 4] [--bench-scroll | --bench-zoom] [--bench-out FILE] [--read-only] [--full-demosaic]"
             ),
         }
     }
@@ -57,6 +70,7 @@ fn main() -> eframe::Result {
         settings.last = settings.roots.first().cloned().unwrap_or_default();
     }
     if auto {
+        settings.compact = zoom_test;
         settings.language = LangSetting::En;
         let p = out.as_ref().expect("--bench-out");
         loupers_core::xmp::editable(p).expect("output path must be writable");
@@ -73,13 +87,20 @@ fn main() -> eframe::Result {
     }
     if auto {
         assert!(
-            dirs.len() >= 2 && out.is_some() && dirs.iter().all(|d| d.is_dir()),
-            "benchmark requires two directories and output"
+            dirs.len() >= if zoom_test { 1 } else { 2 }
+                && out.is_some()
+                && dirs.iter().all(|d| d.is_dir()),
+            "benchmark requires input directories and output"
         )
     }
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([1100., 720.])
+            .with_inner_size(if auto && !zoom_test {
+                [1100., 720.]
+            } else {
+                [1320., 820.]
+            })
+            .with_resizable(!auto)
             .with_min_inner_size([680., 420.]),
         ..Default::default()
     };
@@ -99,11 +120,11 @@ fn main() -> eframe::Result {
                 workers,
                 move || {
                     if !signal.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        ctx.request_repaint()
+                        ready(&ctx)
                     }
                 },
                 Some(Arc::new(Host)),
-                half,
+                demosaic,
             );
             let ctx = cc.egui_ctx.clone();
             let mut fonts = FontDefinitions::default();
@@ -126,16 +147,20 @@ fn main() -> eframe::Result {
                 s.visuals.selection.bg_fill = Color32::from_rgb(46, 91, 110);
                 s.spacing.item_spacing = vec2(6., 5.);
             });
-            let app = App::create(
+            let mut app = App::create(
                 ctx,
                 settings,
                 pool,
                 wake,
                 auto,
-                auto.then(|| bench::Bench::new(launch, entered, out.unwrap())),
+                (auto && !zoom_test)
+                    .then(|| bench::Bench::new(launch, entered, out.take().unwrap())),
                 auto || read_only,
                 fonts,
             );
+            if zoom_test {
+                app.zoom_run = Some(zoom::ZoomRun::new(&mut app, out.unwrap()))
+            }
             Ok(Box::new(app))
         }),
     )
@@ -160,10 +185,16 @@ use std::{
 mod actions;
 mod i18n;
 mod library;
+mod review;
+mod sheet;
 mod views;
 use i18n::*;
 const FULL: DecodeTier = DecodeTier::FullRes;
 struct App {
+    zoom_run: Option<zoom::ZoomRun>,
+    debounce: zoom::Debounce,
+    sheet: sheet::Sheet,
+    review: review::Review,
     #[cfg(test)]
     grid_offset: f32,
     fonts: Option<FontDefinitions>,
@@ -209,9 +240,17 @@ impl App {
         read_only: bool,
         fonts: FontDefinitions,
     ) -> Self {
-        let lib = Library::new(&ctx, &settings.roots, auto && bench.is_none());
+        let lib = Library::new(
+            &ctx,
+            &settings.roots,
+            auto && bench.is_none() && settings.roots.is_empty(),
+        );
         let start = settings.last.clone();
         let mut app = App {
+            zoom_run: None,
+            debounce: Default::default(),
+            sheet: Default::default(),
+            review: Default::default(),
             #[cfg(test)]
             grid_offset: 0.,
             fonts: Some(fonts),
@@ -246,7 +285,7 @@ impl App {
             inspect: false,
             read_only,
         };
-        if !auto {
+        if app.bench.is_none() || app.lang() == Lang::ZhHans {
             app.ensure_fonts()
         }
         app.folder(start);
@@ -274,6 +313,12 @@ impl App {
         self.files.clear();
         self.ids.clear();
         self.reload(&[]);
+        if self.bench.is_none() {
+            if let Some(&first) = self.order.first() {
+                self.select(first, Modifiers::NONE);
+                self.scroll_to = true;
+            }
+        }
         self.save();
     }
     fn save(&self) {
@@ -340,6 +385,13 @@ impl App {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             ids.push(reuse.unwrap_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed)))
         }
+        if structure {
+            if self.review.open {
+                self.ctx
+                    .send_viewport_cmd(ViewportCommand::Fullscreen(false))
+            }
+            self.review = Default::default();
+        }
         self.ids = ids;
         self.files = next;
         if self.fonts.is_some()
@@ -397,6 +449,9 @@ impl App {
     }
     fn reorder(&mut self) {
         self.order = self.filter.order(&self.files);
+        if self.review.open {
+            return;
+        }
         let allowed: HashSet<_> = self.order.iter().copied().collect();
         self.selection.ids.retain(|i| allowed.contains(i));
         if self.selection.focus.is_some_and(|i| !allowed.contains(&i)) {
@@ -462,17 +517,38 @@ impl App {
     }
     fn plan(&mut self, ctx: &Context, visible: Vec<usize>, prefetch: Vec<usize>) {
         let mut jobs = vec![];
-        if let Some(i) = self.selection.focus {
-            if self.zoom != 1. {
+        let tiles = self.tiles();
+        if !tiles.is_empty() {
+            let mut busy = self.textures.uploading() || self.pending.iter().any(|k| k.1 == FULL);
+            for i in tiles {
+                jobs.push((i, PREVIEW, Priority::Preview));
+                jobs.push((i, THUMB, Priority::Preview));
+                let k = (self.ids[i], FULL);
+                if self
+                    .debounce
+                    .check(ctx, self.ids[i], self.review.scale(i), Instant::now())
+                    && (!busy || self.pending.contains(&k))
+                    && !self.textures.has(k)
+                    && !self.failed.contains(&k)
+                {
+                    jobs.push((i, FULL, Priority::Preview));
+                    busy = true
+                }
+            }
+        } else if let Some(i) = self.selection.focus {
+            if !self.textures.uploading()
+                && self
+                    .debounce
+                    .check(ctx, self.ids[i], self.zoom, Instant::now())
+            {
                 jobs.push((i, FULL, Priority::Preview))
             }
             jobs.push((i, PREVIEW, Priority::Preview));
             jobs.push((i, THUMB, Priority::Preview));
-            if let Some(n) = self.order.iter().position(|&v| v == i) {
-                for &id in &self.order[n.saturating_sub(2)..(n + 3).min(self.order.len())] {
-                    if id != i {
-                        jobs.push((id, PREVIEW, Priority::Prefetch))
-                    }
+            // Prefetch one successor only after the current preview is resident.
+            if self.zoom == 1. && self.textures.has((self.ids[i], PREVIEW)) {
+                if let Some(&id) = self.order.iter().skip_while(|&&x| x != i).nth(1) {
+                    jobs.push((id, PREVIEW, Priority::Prefetch))
                 }
             }
         }
@@ -490,23 +566,38 @@ impl App {
         }
     }
     fn drain(&mut self, ctx: &Context) {
-        let full = self
-            .selection
-            .focus
-            .filter(|_| self.zoom != 1.)
-            .map(|i| self.ids[i]);
-        self.textures.release_full(full);
+        let tiles = self.tiles();
+        let full: Vec<_> = if tiles.is_empty() {
+            self.selection
+                .focus
+                .filter(|_| zoom::wants_detail(self.zoom))
+                .map(|i| self.ids[i])
+                .into_iter()
+                .collect()
+        } else {
+            tiles
+                .into_iter()
+                .filter(|&i| self.review.detail(i))
+                .map(|i| self.ids[i])
+                .collect()
+        };
+        self.debounce.retain(&full);
+        self.textures.release_full(&full);
         while let Ok((j, r)) = self.pool.rx.try_recv() {
             if !self.pool.queue.accept(&j) {
                 continue;
             }
             let k = (j.id, j.tier);
             self.pending.remove(&k);
-            if j.tier == FULL && full != Some(j.id) {
+            if j.tier == FULL && !full.contains(&j.id) {
                 continue;
             }
             match r {
                 Ok(img) => {
+                    if j.tier == FULL {
+                        self.textures.start_full(j.id, img);
+                        continue;
+                    }
                     if j.tier == THUMB {
                         let mut b = Vec::with_capacity(img.rgba8.len() + 4);
                         b.extend(img.width.to_le_bytes());
@@ -560,19 +651,51 @@ impl eframe::App for App {
             self.ensure_fonts()
         }
         self.drain(ctx);
-        if !self.auto && !ctx.wants_keyboard_input() {
+        self.textures.pump(ctx);
+        if !self.auto && !self.sheet.active() && !ctx.wants_keyboard_input() {
             self.shortcuts(ctx)
         }
-        self.toolbar(ctx);
+        if self.review.open {
+            self.overlay(ctx);
+            return;
+        }
+        if !self.settings.compact || self.bench.is_some() {
+            self.toolbar(ctx)
+        } else if self.hud || !self.status.is_empty() {
+            TopBottomPanel::top("feedback").show(ctx, |ui| self.feedback(ui));
+        }
+        if self.review.open {
+            ctx.request_repaint();
+            return;
+        }
         if self.sidebar {
             self.side(ctx)
         }
-        if let Some(i) = self.selection.focus {
-            self.preview(ctx, i)
+        if self.settings.compact && self.bench.is_none() {
+            self.viewer(ctx)
+        } else if let Some(i) = self.selection.focus {
+            if self.tiles().is_empty() {
+                self.review.hover = None;
+                self.preview(ctx, i)
+            } else {
+                SidePanel::right("compare")
+                    .exact_width(ctx.available_rect().width() * 0.66)
+                    .show(ctx, |ui| self.compare(ui));
+            }
         }
         let end = self.grid(ctx, self.bench.as_ref().map(|b| b.offset));
         if let Some(action) = self.context_action.take() {
             self.act(action)
+        }
+        if !self.auto {
+            self.archive_sheet(ctx)
+        }
+        if let Some(mut z) = self.zoom_run.take() {
+            z.advance(ctx, self);
+            if !z.fitting() {
+                z.tick(ctx, self)
+            }
+            self.zoom_run = Some(z);
         }
         if let Some(mut b) = self.bench.take() {
             b.tick(ctx, self, now, dt, end);
@@ -638,8 +761,10 @@ fn culling_session() {
     };
     let none = Modifiers::NONE;
     let cmd = Modifiers::COMMAND;
-    key(&mut app, K::ArrowRight, none);
     assert_eq!(app.selection.focus, Some(0));
+    key(&mut app, K::ArrowRight, none);
+    assert_eq!(app.selection.focus, Some(1));
+    key(&mut app, K::ArrowLeft, none);
     key(&mut app, K::Num5, none);
     key(&mut app, K::A, none);
     assert_eq!(
@@ -669,7 +794,7 @@ fn culling_session() {
     key(&mut app, K::X, none);
     app.settings.persist_reject = false;
     key(&mut app, K::G, none);
-    assert!(app.settings.compact);
+    assert!(!app.settings.compact);
     key(&mut app, K::X, none);
     key(&mut app, K::X, Modifiers::ALT);
     assert_eq!(app.order, [0]);
@@ -709,6 +834,7 @@ fn grid_input_and_cjk() {
         true,
         FontDefinitions::default(),
     );
+    a.settings.compact = false;
     a.settings.language = LangSetting::ZhHans;
     a.ensure_fonts();
     let run = |a: &mut App, events: Vec<Event>| {
@@ -755,4 +881,31 @@ fn grid_input_and_cjk() {
         "{}",
         a.grid_offset
     );
+
+    let drag = |app: &mut App, x, y, z| {
+        let pt = pos2(x, y);
+        let end = pos2(x, z);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(app, vec![Event::PointerMoved(pt)]);
+        run(app, vec![button(pt, true)]);
+        run(app, vec![Event::PointerMoved(end)]);
+        run(app, vec![button(end, false)]);
+        run(app, vec![]);
+    };
+    let old = a.grid_offset;
+    drag(&mut a, 801., 250., 420.);
+    assert!(a.grid_offset > old + 200., "scrollbar {}", a.grid_offset);
+    a.filter.sort = Sort::Capture;
+    for (i, f) in a.files.iter_mut().enumerate() {
+        f.info.date = format!("2025-08-{:02}", 1 + i / 10)
+    }
+    a.reorder();
+    run(&mut a, vec![]);
+    drag(&mut a, 798., 410., 75.);
+    assert!(a.grid_offset < 900., "date map {}", a.grid_offset);
 }

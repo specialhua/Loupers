@@ -76,7 +76,7 @@ impl Bench {
             Phase::First => {
                 r["first_update_ms"] = json!((epoch() - self.launch) * 1000.);
                 self.phase = Phase::Settle;
-                ctx.request_repaint()
+                ready(ctx)
             }
             Phase::Settle => {
                 if r.get("first_frame_ms").is_none() {
@@ -93,7 +93,7 @@ impl Bench {
                 if settled {
                     self.phase = Phase::Scroll;
                     self.offset = 48.;
-                    ctx.request_repaint()
+                    ready(ctx)
                 }
             }
             Phase::Scroll => {
@@ -104,7 +104,7 @@ impl Bench {
                 } else {
                     self.offset += 48.
                 }
-                ctx.request_repaint()
+                ready(ctx)
             }
             Phase::Quiet => {
                 if settled && scans_done {
@@ -122,7 +122,7 @@ impl Bench {
                     let timer = ctx.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs(10));
-                        timer.request_repaint()
+                        ready(&timer)
                     });
                 }
             }
@@ -144,10 +144,22 @@ impl Bench {
                     }
                     return;
                 }
-                r["idle_seconds"] = json!(elapsed.as_secs_f64());
-                r["idle_cpu_pct"] = json!((usage().0 - cpu) * 100. / elapsed.as_secs_f64());
-                r["idle_updates"] = json!(self.idle_frames);
-                r["before"] = snapshot(a);
+                let pct = (usage().0 - cpu) * 100. / elapsed.as_secs_f64();
+                if r.get("idle_seconds").is_none() {
+                    // Preserve the original post-scroll 10s gate. A second,
+                    // independent window is diagnostic only.
+                    r["idle_seconds"] = json!(elapsed.as_secs_f64());
+                    r["idle_cpu_pct"] = json!(pct);
+                    r["idle_updates"] = json!(self.idle_frames);
+                    r["before"] = snapshot(a);
+                    self.phase = Phase::Idle(now, usage().0);
+                    self.idle_frames = 0;
+                    ctx.request_repaint_after(Duration::from_millis(10050));
+                    return;
+                }
+                r["steady_seconds"] = json!(elapsed.as_secs_f64());
+                r["steady_cpu_pct"] = json!(pct);
+                r["steady_updates"] = json!(self.idle_frames);
                 // Simulate returning to the top and immediately changing folders mid-flight.
                 a.invalidate();
                 for i in 0..a.files.len().min(96) {
@@ -159,7 +171,7 @@ impl Bench {
                 r["after"] = snapshot(a);
                 self.offset = 0.;
                 self.phase = Phase::Switch;
-                ctx.request_repaint()
+                ready(ctx)
             }
             Phase::Switch => {
                 if settled && scans_done {

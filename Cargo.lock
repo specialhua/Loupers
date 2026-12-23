@@ -1055,53 +1055,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "loupers-core"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "roxmltree",
- "tempfile",
- "time",
-]
-
-[[package]]
-name = "loupers-media"
-version = "0.1.0"
-dependencies = [
- "cc",
- "image",
- "loupers-core",
- "jpeg-decoder",
- "kamadak-exif",
- "lru",
-]
-
-[[package]]
-name = "loupers-platform"
-version = "0.1.0"
-dependencies = [
- "cc",
- "loupers-core",
- "libc",
- "notify",
- "tempfile",
-]
-
-[[package]]
-name = "loupers-ui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "loupers-core",
- "loupers-media",
- "loupers-platform",
- "lru",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,6 +1286,57 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "loupers-core"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "roxmltree",
+ "serde",
+ "tempfile",
+ "time",
+]
+
+[[package]]
+name = "loupers-media"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "image",
+ "jpeg-decoder",
+ "kamadak-exif",
+ "loupers-core",
+ "lru",
+ "tempfile",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "loupers-platform"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "loupers-core",
+ "notify",
+ "tempfile",
+]
+
+[[package]]
+name = "loupers-ui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "loupers-core",
+ "loupers-media",
+ "loupers-platform",
+ "lru",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "lru"

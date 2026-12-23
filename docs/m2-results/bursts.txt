@@ -1,0 +1,5 @@
+photos=897 edges=1230 errors=0 scan_ms=288 peak_bytes=15548416
+50% groups=196 members=675 largest=22 us=75
+65% groups=180 members=547 largest=12 us=61
+75% groups=164 members=448 largest=9 us=53
+90% groups=78 members=185 largest=6 us=26

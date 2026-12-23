@@ -10,3 +10,4 @@ roxmltree="0.20"
 time={version="0.3", features=["formatting"]}
 crc32fast="1"
 tempfile="3"
+serde={version="1",features=["derive"]}

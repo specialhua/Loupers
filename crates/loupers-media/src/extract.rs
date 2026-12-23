@@ -9,6 +9,7 @@ struct Reader {
     len: u64,
     left: u64,
     best: (u64, u64),
+    area: u64,
     orientation: u8,
 }
 fn be(b: &[u8]) -> u32 {
@@ -26,14 +27,34 @@ impl Reader {
         Ok(b)
     }
     fn candidate(&mut self, p: u64, n: u64) {
-        if n > self.best.1
-            && n >= 4
+        if n >= 4
             && n <= MAX
             && p <= self.len
             && n <= self.len - p
             && self.read(p, 3).is_ok_and(|b| b == [255, 216, 255])
         {
-            self.best = (p, n)
+            // Compressed byte length alone can rank a noisy thumbnail above a preview.
+            if self.best.1 == 0 {
+                self.best = (p, n);
+                return;
+            }
+            let dims = |f: &mut File, offset: u64, len: u64| -> Option<u64> {
+                f.seek(SeekFrom::Start(offset)).ok()?;
+                let mut d = jpeg_decoder::Decoder::new(std::io::BufReader::new(
+                    f.take(len.min(512 * 1024)),
+                ));
+                d.read_info().ok()?;
+                let info = d.info()?;
+                Some(info.width as u64 * info.height as u64)
+            };
+            if self.area == 0 {
+                self.area = dims(&mut self.f, self.best.0, self.best.1).unwrap_or(0)
+            }
+            let area = dims(&mut self.f, p, n).unwrap_or(0);
+            if (area, n) > (self.area, self.best.1) {
+                self.area = area;
+                self.best = (p, n)
+            }
         }
     }
     fn tiff(&mut self, h: &[u8]) -> io::Result<()> {
@@ -150,6 +171,7 @@ pub fn embedded(path: &Path) -> io::Result<(Option<Vec<u8>>, u8)> {
         len,
         left: 512 * 1024,
         best: (0, 0),
+        area: 0,
         orientation: 0,
     };
     let h = r.read(0, 8)?;

@@ -1,0 +1,54 @@
+{
+  "camera": "FUJIFILM X-T3",
+  "embedded_full": 5,
+  "errors": 0,
+  "exif_resolution": "4416 \u00d7 2944",
+  "full_peak": 1,
+  "full_started": 5,
+  "passed": true,
+  "peak_rss": 343638016,
+  "photos": [
+    {
+      "detail_ms": 287,
+      "file": "DSCF2012.RAF",
+      "height": 2944.0,
+      "mode": "2.25x",
+      "peak_bytes": 290750464,
+      "width": 4416.0
+    },
+    {
+      "detail_ms": 179,
+      "file": "DSCF2013.RAF",
+      "height": 4416.0,
+      "mode": "1:1",
+      "peak_bytes": 343080960,
+      "width": 2944.0
+    },
+    {
+      "detail_ms": 316,
+      "file": "DSCF2014.RAF",
+      "height": 4416.0,
+      "mode": "2.25x",
+      "peak_bytes": 343261184,
+      "width": 2944.0
+    },
+    {
+      "detail_ms": 183,
+      "file": "DSCF2015.RAF",
+      "height": 4416.0,
+      "mode": "1:1",
+      "peak_bytes": 343556096,
+      "width": 2944.0
+    },
+    {
+      "detail_ms": 316,
+      "file": "DSCF2016.RAF",
+      "height": 4416.0,
+      "mode": "2.25x",
+      "peak_bytes": 343638016,
+      "width": 2944.0
+    }
+  ],
+  "read_only": true,
+  "sha256": "0bc636d225a231259c331be0e15f31fe2c6d04c3fd269e9d266c77a8b03b3cf7"
+}

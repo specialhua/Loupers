@@ -71,7 +71,14 @@ pub fn inspect(p: &Path) -> Info {
             text(Tag::FocalLength),
             text(Tag::FNumber),
             text(Tag::ExposureTime),
-            format!("ISO {}", text(Tag::PhotographicSensitivity)),
+            {
+                let iso = text(Tag::PhotographicSensitivity);
+                if iso.is_empty() {
+                    String::new()
+                } else {
+                    format!("ISO {iso}")
+                }
+            },
             text(Tag::ExposureBiasValue),
         ]
         .join("  "),

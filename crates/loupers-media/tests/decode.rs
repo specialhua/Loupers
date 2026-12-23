@@ -35,13 +35,23 @@ fn real_raw_pool() {
             assert!(result.is_err())
         } else {
             let b = result.unwrap();
-            assert_eq!(
-                (b.width, b.height, b.rgba8.len()),
-                (256, 192, 256 * 192 * 4)
-            );
+            assert_eq!((b.width, b.height, b.rgba8.len()), (128, 96, 128 * 96 * 4));
             assert!(b.rgba8.chunks_exact(4).any(|v| v[0] > 20));
         }
     }
+    let counts = pool.queue.counts();
+    assert_eq!(counts.full_peak, 1);
+    assert_eq!(counts.full_started, 40);
+    let explicit = Pool::with_platform(2, || {}, None, true);
+    explicit.queue.submit(Job {
+        priority: Priority::Preview,
+        generation: 0,
+        id: 1,
+        path: p.clone(),
+        tier: DecodeTier::FullRes,
+    });
+    let img = explicit.rx.recv().unwrap().1.unwrap();
+    assert_eq!((img.width, img.height), (256, 192));
     fs::remove_dir_all(root).unwrap()
 }
 #[test]
