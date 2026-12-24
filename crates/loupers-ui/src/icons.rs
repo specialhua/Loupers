@@ -21,6 +21,7 @@ pub enum Icon {
     Copy,
     Rename,
     Sync,
+    Refresh,
 }
 
 pub fn button(ui: &mut Ui, icon: Icon, active: bool, title: &str) -> Response {
@@ -158,6 +159,12 @@ pub fn paint(p: &Painter, center: Pos2, icon: Icon, color: Color32) {
         Sync => {
             line(&[(1., 6.), (4., 3.), (14., 3.), (11., 1.)]);
             line(&[(15., 10.), (12., 13.), (2., 13.), (5., 15.)]);
+        }
+        Refresh => {
+            line(&[(3., 6.), (3., 3.), (12., 3.), (14., 6.)]);
+            line(&[(12., 1.), (14., 4.), (11., 5.)]);
+            line(&[(13., 10.), (13., 13.), (4., 13.), (2., 10.)]);
+            line(&[(4., 15.), (2., 12.), (5., 11.)]);
         }
     }
 }

@@ -194,3 +194,93 @@ fn reject_sidecar_symlink() {
     assert!(loupers_core::xmp::write(&src, &Marks::default(), &loupers_platform::Host).is_err());
     assert_eq!(fs::read_to_string(&src).unwrap(), "keep")
 }
+
+#[test]
+fn preview_cancellable_stops_early() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..200 {
+        fs::write(tmp.path().join(format!("{i:04}.RAF")), "x").unwrap();
+    }
+    let files = scan(tmp.path()).unwrap();
+    let pat = Pattern {
+        prefix: "P_".into(),
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let mut seen = 0usize;
+    let res = preview_cancellable(&files, &pat, &stop, |p| {
+        seen = p.checked;
+        if p.checked >= 10 {
+            stop.store(true, Ordering::Release);
+        }
+    })
+    .unwrap();
+    assert!(res.is_none());
+    assert!(seen >= 10 && seen < 200);
+}
+
+#[test]
+fn rename_cancellable_rolls_back_reverse_and_reports_rollback_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for i in 0..5 {
+        fs::write(dir.join(format!("{i:02}.RAF")), format!("raw-{i}")).unwrap();
+        fs::write(dir.join(format!("{i:02}.xmp")), format!("xmp-{i}")).unwrap();
+    }
+    let files = scan(dir).unwrap();
+    let pat = Pattern {
+        prefix: "NEW_".into(),
+        original: false,
+        number: true,
+        start: 1,
+        width: 3,
+        ..Default::default()
+    };
+
+    // 1. Cancel mid-rename rolls back all moved files in reverse without overwrite.
+    let stop = AtomicBool::new(false);
+    let out = rename_cancellable(&files, &pat, &stop, exclusive, |p| {
+        if p.done >= 2 {
+            stop.store(true, Ordering::Release);
+        }
+    });
+    assert!(out.cancelled);
+    assert!(out.error.is_none());
+    assert!(out.rollback_errors.is_empty());
+    assert_eq!(out.renamed, 0);
+    for i in 0..5 {
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("{i:02}.RAF"))).unwrap(),
+            format!("raw-{i}")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("{i:02}.xmp"))).unwrap(),
+            format!("xmp-{i}")
+        );
+        assert!(!dir.join(format!("NEW_{:03}.RAF", i + 1)).exists());
+    }
+
+    // 2. Cancel when an external file occupies a moved source path reports rollback failure without clobbering.
+    let stop2 = AtomicBool::new(false);
+    let out2 = rename_cancellable(&files, &pat, &stop2, exclusive, |p| {
+        if p.done == 2 && !p.rolling_back {
+            fs::write(dir.join("01.RAF"), "external-keep").unwrap();
+            stop2.store(true, Ordering::Release);
+        }
+    });
+    assert!(out2.cancelled);
+    assert!(out2.error.is_none());
+    assert_eq!(out2.rollback_errors.len(), 1);
+    assert!(out2.rollback_errors[0].contains("01.RAF"));
+    assert_eq!(fs::read_to_string(dir.join("00.RAF")).unwrap(), "raw-0");
+    assert_eq!(fs::read_to_string(dir.join("00.xmp")).unwrap(), "xmp-0");
+    assert_eq!(fs::read_to_string(dir.join("01.xmp")).unwrap(), "xmp-1");
+    assert_eq!(
+        fs::read_to_string(dir.join("01.RAF")).unwrap(),
+        "external-keep"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("NEW_002.RAF")).unwrap(),
+        "raw-1"
+    );
+}

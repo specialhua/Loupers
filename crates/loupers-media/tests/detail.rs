@@ -94,3 +94,67 @@ fn cancel_superseded_detail_while_worker_is_busy() {
         (1, 1, 0, 2)
     );
 }
+
+#[test]
+fn full_demosaic_bypasses_embedded_preview_and_tracks_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sensor.dng");
+    // Use real sensor DNG fixture; full_demosaic must use libraw_full_demosaic, not half or embedded.
+    fs::write(&path, fixtures::dng()).unwrap();
+    let pool = Pool::with_platform(2, || {}, None, true);
+    pool.queue.submit(Job {
+        priority: Priority::Preview,
+        generation: 0,
+        id: 1,
+        path: path.clone(),
+        tier: DecodeTier::FullRes,
+    });
+    let full = pool.rx.recv().unwrap().1.unwrap();
+    assert_eq!(
+        pool.detail_stats
+            .libraw_full_demosaic
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(pool.detail_stats.embedded_full.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        pool.detail_stats.libraw_half_full.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        full.rgba8.len(),
+        (full.width as usize) * (full.height as usize) * 4
+    );
+    assert!(full.rgba8.chunks_exact(4).all(|px| px[3] == 255));
+
+    // Compare against default half-size sensor fallback to confirm full_demosaic is genuinely larger.
+    let half = Decoder.decode_full_res(&path).unwrap();
+    assert!(
+        full.width >= half.width && full.height >= half.height,
+        "full {:?} should not be smaller than half {:?}",
+        (full.width, full.height),
+        (half.width, half.height)
+    );
+}
+
+#[test]
+#[ignore = "requires M33_SAMPLE pointing to a local 40MP+ RAW file (read-only)"]
+fn measure_single_full_demosaic_rss() {
+    let sample = std::path::PathBuf::from(std::env::var_os("M33_SAMPLE").expect("M33_SAMPLE"));
+    let t0 = std::time::Instant::now();
+    let img = loupers_media::decode_full_demosaic(&sample).unwrap();
+    let ms = t0.elapsed().as_millis();
+    assert!(img.width > 0 && img.height > 0);
+    assert_eq!(
+        img.rgba8.len(),
+        (img.width as usize) * (img.height as usize) * 4
+    );
+    eprintln!(
+        "M33 single full_demosaic: {}x{} ({:.2} MP) in {} ms, rgba={} bytes",
+        img.width,
+        img.height,
+        (img.width as f64 * img.height as f64) / 1e6,
+        ms,
+        img.rgba8.len()
+    );
+}

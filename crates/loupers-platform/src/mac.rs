@@ -13,6 +13,14 @@ extern "C" {
     fn im_trash(p: *const c_char) -> *mut c_char;
     fn im_restore(a: *const c_char, b: *const c_char) -> i32;
     fn im_pick() -> *mut c_char;
+    fn im_volume(
+        p: *const c_char,
+        local: *mut i32,
+        internal: *mut i32,
+        removable: *mut i32,
+        secure_digital: *mut i32,
+        name_out: *mut *mut c_char,
+    ) -> i32;
 }
 fn path(p: &Path) -> Result<CString, String> {
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())
@@ -41,6 +49,50 @@ pub fn restore(a: &Path, b: &Path) -> Result<(), String> {
 }
 pub fn pick() -> Option<PathBuf> {
     unsafe { owned(im_pick()).ok().map(from_bytes) }
+}
+pub fn volume(p: &Path) -> VolumeInfo {
+    let Ok(cpath) = path(p) else {
+        return VolumeInfo::offline();
+    };
+    let (mut local, mut internal, mut removable, mut secure_digital) = (-1, -1, -1, 0);
+    let mut name_ptr: *mut c_char = std::ptr::null_mut();
+    let online = unsafe {
+        im_volume(
+            cpath.as_ptr(),
+            &mut local,
+            &mut internal,
+            &mut removable,
+            &mut secure_digital,
+            &mut name_ptr,
+        )
+    } != 0;
+    let name = if !name_ptr.is_null() {
+        unsafe { owned(name_ptr) }
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !online {
+        return VolumeInfo::offline();
+    }
+    let tri = |v: i32| match v {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    let kind = classify_volume(VolumeFlags {
+        local: tri(local),
+        internal: tri(internal),
+        removable: tri(removable),
+        secure_digital: secure_digital != 0,
+    });
+    VolumeInfo {
+        kind,
+        name,
+        online: true,
+    }
 }
 impl Thumbnail for Host {
     fn scaled(&self, p: &Path, n: u32) -> Result<DecodedImage, String> {

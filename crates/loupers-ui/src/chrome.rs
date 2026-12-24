@@ -271,10 +271,19 @@ impl App {
             ui,
             Icon::Grid,
             grid,
-            &format!("{}  G", if grid { l.preview() } else { l.large() }),
+            &format!(
+                "{}  G{}",
+                if grid { l.preview() } else { l.large() },
+                if grid {
+                    format!("  ·  {}", l.quick_look())
+                } else {
+                    String::new()
+                }
+            ),
         )
         .clicked()
         {
+            self.close_quick_look();
             self.act(Action::Grid)
         }
         let grid = self.mode() == ViewMode::Grid;
@@ -332,15 +341,18 @@ impl App {
         if icon(ui, Icon::Stats, self.hud, l.stats()).clicked() {
             self.hud ^= true;
         }
-        let single = self.mode() == ViewMode::Preview && self.selection.focus.is_some();
-        let compare = self.mode() == ViewMode::PreviewCompare;
+        let quick = self.quick.is_open();
+        let single = quick || (self.mode() == ViewMode::Preview && self.selection.focus.is_some());
+        let compare = !quick && self.mode() == ViewMode::PreviewCompare;
         ui.add_enabled_ui(single, |ui| {
             if icon(ui, Icon::Info, single && self.inspect, l.info()).clicked() {
                 self.inspect ^= true;
             }
         });
         ui.add_enabled_ui(single || compare, |ui| {
-            let zoom = if compare {
+            let zoom = if quick {
+                self.quick.zoom
+            } else if compare {
                 self.review.scale(self.selection.focus.unwrap_or_default())
             } else if single {
                 self.zoom

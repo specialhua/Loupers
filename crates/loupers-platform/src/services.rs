@@ -70,11 +70,82 @@ impl Monitor {
         (out, self.queued.values().min().map(|t| *t - now))
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VolumeKind {
+    Internal,
+    External,
+    SdCard,
+    Removable,
+    Network,
+    #[default]
+    Folder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeFlags {
+    pub local: Option<bool>,
+    pub internal: Option<bool>,
+    pub removable: Option<bool>,
+    pub secure_digital: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub kind: VolumeKind,
+    pub name: String,
+    pub online: bool,
+}
+
+impl VolumeInfo {
+    pub fn offline() -> Self {
+        Self {
+            kind: VolumeKind::Folder,
+            name: String::new(),
+            online: false,
+        }
+    }
+}
+
+/// Pure volume classification from native OS resource flags and DiskArbitration
+/// device protocol. Never guesses from path strings or generic USB readers;
+/// falls back to `VolumeKind::Folder` when uncertain.
+pub fn classify_volume(flags: VolumeFlags) -> VolumeKind {
+    match flags.local {
+        Some(false) => VolumeKind::Network,
+        Some(true) => {
+            if flags.secure_digital {
+                VolumeKind::SdCard
+            } else {
+                match (flags.removable, flags.internal) {
+                    (Some(true), _) => VolumeKind::Removable,
+                    (Some(false) | None, Some(true)) => VolumeKind::Internal,
+                    (Some(false) | None, Some(false)) => VolumeKind::External,
+                    _ => VolumeKind::Folder,
+                }
+            }
+        }
+        None => {
+            if flags.secure_digital {
+                VolumeKind::SdCard
+            } else {
+                VolumeKind::Folder
+            }
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 mod fallback {
     use super::*;
     pub fn pick() -> Option<PathBuf> {
         None
+    }
+    pub fn volume(p: &Path) -> VolumeInfo {
+        VolumeInfo {
+            kind: VolumeKind::Folder,
+            name: String::new(),
+            online: p.is_dir(),
+        }
     }
     pub fn trash(_: &Path) -> Result<PathBuf, String> {
         Err("Reversible trash requires macOS".into())
@@ -100,7 +171,7 @@ mod fallback {
 use super::mac as native;
 #[cfg(not(target_os = "macos"))]
 use fallback as native;
-pub use native::pick;
+pub use native::{pick, volume};
 #[derive(Default)]
 pub struct Batch(Vec<(PathBuf, PathBuf)>);
 impl Batch {
@@ -257,4 +328,123 @@ fn changes() {
     std::fs::write(&f, b"x").unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(watch.poll().0.is_empty())
+}
+
+#[test]
+fn volume_classification_matrix() {
+    let cases = [
+        (
+            VolumeFlags {
+                local: Some(false),
+                internal: None,
+                removable: None,
+                secure_digital: false,
+            },
+            VolumeKind::Network,
+        ),
+        (
+            VolumeFlags {
+                local: Some(false),
+                internal: Some(false),
+                removable: Some(true),
+                secure_digital: true,
+            },
+            VolumeKind::Network,
+        ),
+        // Built-in or native Secure Digital bus -> SdCard.
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: Some(true),
+                removable: Some(true),
+                secure_digital: true,
+            },
+            VolumeKind::SdCard,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: Some(false),
+                removable: Some(false),
+                secure_digital: true,
+            },
+            VolumeKind::SdCard,
+        ),
+        // USB card reader without Secure Digital protocol stays generic Removable/External.
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: Some(false),
+                removable: Some(true),
+                secure_digital: false,
+            },
+            VolumeKind::Removable,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: None,
+                removable: Some(true),
+                secure_digital: false,
+            },
+            VolumeKind::Removable,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: Some(true),
+                removable: Some(false),
+                secure_digital: false,
+            },
+            VolumeKind::Internal,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: Some(false),
+                removable: Some(false),
+                secure_digital: false,
+            },
+            VolumeKind::External,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: None,
+                removable: Some(false),
+                secure_digital: false,
+            },
+            VolumeKind::Folder,
+        ),
+        (
+            VolumeFlags {
+                local: Some(true),
+                internal: None,
+                removable: None,
+                secure_digital: false,
+            },
+            VolumeKind::Folder,
+        ),
+        (VolumeFlags::default(), VolumeKind::Folder),
+    ];
+    for (flags, expected) in cases {
+        assert_eq!(classify_volume(flags), expected, "{flags:?}");
+    }
+}
+
+#[test]
+fn volume_probe_online_tempdir_and_missing_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let online = volume(dir.path());
+    assert!(online.online);
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(online.kind, VolumeKind::Network);
+        assert!(!online.name.is_empty());
+    }
+    let missing = dir.path().join("unplugged-card/DCIM");
+    let offline = volume(&missing);
+    assert!(!offline.online);
+    assert_eq!(offline.kind, VolumeKind::Folder);
+    assert!(offline.name.is_empty());
 }

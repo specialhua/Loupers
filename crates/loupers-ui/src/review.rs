@@ -111,6 +111,7 @@ impl App {
         self.set_page(0)
     }
     pub fn toggle_review(&mut self) {
+        self.close_quick_look();
         if self.review.open {
             self.review.open = false;
             self.review.hover = None;
@@ -142,6 +143,7 @@ impl App {
         }
     }
     fn regroup(&mut self, pct: u8) {
+        self.close_quick_look();
         self.review.pct = pct;
         let g = self.review.graph.as_ref().unwrap();
         self.review.groups = g.groups(pct);
@@ -253,6 +255,9 @@ impl App {
     pub fn overlay(&mut self, ctx: &Context) {
         let l = self.lang();
         TopBottomPanel::top("review").show(ctx, |ui| {
+            if self.sheet.active() {
+                ui.disable();
+            }
             ui.horizontal_wrapped(|ui| {
                 if icon(ui, Icon::Close, false, l.close()).clicked() {
                     self.toggle_review();
@@ -291,6 +296,9 @@ impl App {
         });
         if self.review.open {
             TopBottomPanel::bottom("review-controls").show(ctx, |ui| {
+                if self.sheet.active() {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     self.sync_control(ui);
                     if icon(ui, Icon::Zoom, false, l.zoom()).clicked() {
@@ -314,7 +322,12 @@ impl App {
                     });
                 })
             });
-            CentralPanel::default().show(ctx, |ui| self.compare(ui));
+            CentralPanel::default().show(ctx, |ui| {
+                if self.sheet.active() {
+                    ui.disable();
+                }
+                self.compare(ui)
+            });
             self.plan(ctx, vec![], vec![])
         }
     }

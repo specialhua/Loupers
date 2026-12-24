@@ -18,10 +18,22 @@ use std::sync::{
 };
 static FULL_GATE: Mutex<()> = Mutex::new(());
 static RAW_GATE: Mutex<()> = Mutex::new(());
-fn sensor(p: &Path, half: bool) -> Result<DynamicImage, String> {
+#[derive(Default)]
+pub struct DetailStats {
+    pub embedded_full: AtomicU64,
+    pub companion_full: AtomicU64,
+    pub libraw_half_full: AtomicU64,
+    pub libraw_full_demosaic: AtomicU64,
+    pub rendered_full: AtomicU64,
+}
+fn sensor(p: &Path, half: bool, max_dim: Option<u32>) -> Result<DecodedImage, String> {
     let _permit = RAW_GATE.lock().unwrap_or_else(|e| e.into_inner());
-    // Never retain a native heap on a dormant pool thread.
-    raw::Raw::new().decode(p, half)
+    // Hold RAW_GATE across LibRaw decode and any downsampling so large
+    // intermediate buffers never overlap across pool threads.
+    raw::Raw::new().decode_scaled(p, half, max_dim)
+}
+pub fn decode_full_demosaic(p: &Path) -> Result<DecodedImage, String> {
+    detail(p, None, true, None)
 }
 fn high_res(p: &Path) -> Option<DynamicImage> {
     let (data, o) = extract::embedded(p).ok()?;
@@ -62,7 +74,7 @@ fn detail(
     p: &Path,
     platform: Option<&dyn Thumbnail>,
     demosaic: bool,
-    embedded_count: Option<&AtomicU64>,
+    stats: Option<&DetailStats>,
 ) -> Result<DecodedImage, String> {
     let _permit = FULL_GATE.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -70,8 +82,8 @@ fn detail(
     if catalog::RAW.contains(&ext.as_str()) {
         if !demosaic {
             if let Some(img) = high_res(p) {
-                if let Some(counter) = embedded_count {
-                    counter.fetch_add(1, Ordering::Relaxed);
+                if let Some(s) = stats {
+                    s.embedded_full.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(rgba(img));
             }
@@ -83,25 +95,46 @@ fn detail(
                 if let Some(host) = platform {
                     if let Ok(img) = host.scaled(&pair, 0) {
                         if img.width.max(img.height) >= 1920 {
+                            if let Some(s) = stats {
+                                s.companion_full.fetch_add(1, Ordering::Relaxed);
+                            }
                             return Ok(img);
                         }
                     }
                 }
                 if let Ok(img) = load_mode(&pair, None, true) {
                     if img.width.max(img.height) >= 1920 {
+                        if let Some(s) = stats {
+                            s.companion_full.fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(img);
                     }
                 }
             }
         }
-        return sensor(p, !demosaic).map(rgba);
+        let img = sensor(p, !demosaic, None)?;
+        if let Some(s) = stats {
+            if demosaic {
+                s.libraw_full_demosaic.fetch_add(1, Ordering::Relaxed);
+            } else {
+                s.libraw_half_full.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        return Ok(img);
     }
     if let Some(host) = platform {
         if let Ok(img) = host.scaled(p, 0) {
+            if let Some(s) = stats {
+                s.rendered_full.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(img);
         }
     }
-    load_mode(p, None, true)
+    let img = load_mode(p, None, true)?;
+    if let Some(s) = stats {
+        s.rendered_full.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(img)
 }
 fn decode<R: std::io::BufRead + std::io::Seek>(
     r: ImageReader<R>,
@@ -148,7 +181,7 @@ fn load_mode(p: &Path, dim: Option<u32>, half: bool) -> Result<DecodedImage, Str
         }
         decode(ImageReader::open(p).map_err(|e| e.to_string())?, 0).map_err(|e| e.to_string())?
     } else {
-        sensor(p, half || dim.is_some())?
+        return sensor(p, half || dim.is_some(), dim);
     };
     if let Some(n) = dim {
         if n == 0 {
@@ -181,6 +214,7 @@ impl MediaDecoder for Decoder {
 pub type Output = (Job, Result<DecodedImage, String>);
 pub struct Pool {
     pub embedded_full: Arc<AtomicU64>,
+    pub detail_stats: Arc<DetailStats>,
     pub queue: Arc<Scheduler>,
     pub rx: mpsc::Receiver<Output>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -199,9 +233,11 @@ impl Pool {
         let queue = Arc::new(Scheduler::default());
         let (tx, rx) = mpsc::sync_channel(8);
         let embedded_full = Arc::<AtomicU64>::default();
+        let detail_stats = Arc::<DetailStats>::default();
         let threads = (0..count.clamp(1, 16))
             .map(|_| {
                 let embedded = embedded_full.clone();
+                let stats = detail_stats.clone();
                 let platform = platform.clone();
                 let (q, tx, wake) = (queue.clone(), tx.clone(), wake.clone());
                 thread::spawn(move || {
@@ -217,7 +253,13 @@ impl Pool {
                         };
                         let ext = catalog::ext(&j.path);
                         let r = if n == 0 {
-                            detail(&j.path, platform.as_deref(), demosaic, Some(&embedded))
+                            let before = stats.embedded_full.load(Ordering::Relaxed);
+                            let res = detail(&j.path, platform.as_deref(), demosaic, Some(&stats));
+                            let after = stats.embedded_full.load(Ordering::Relaxed);
+                            if after > before {
+                                embedded.fetch_add(after - before, Ordering::Relaxed);
+                            }
+                            res
                         } else {
                             if n == 256 {
                                 fast::small(&j.path).map(|im| {
@@ -265,6 +307,7 @@ impl Pool {
             rx,
             threads,
             embedded_full,
+            detail_stats,
         }
     }
 }

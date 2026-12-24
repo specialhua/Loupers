@@ -4,7 +4,7 @@
 
 A lightweight, fast RAW photo culling and organization desktop app written in Rust (`egui` + `wgpu`) — built for direct folder and SD-card workflows with no import step or managed library.
 
-> **Status (`v0.1.0`)**: macOS is the primary platform (tested on Apple Silicon; Intel Mac is unverified). Windows x64 and Linux ARM64 pass cross-compilation checks, with native runtime verification pending.
+> **Status (`v0.1.0`, `v0.2` in progress on `main`)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
 
 ## Features
 
@@ -12,11 +12,11 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 - **Real-time monitoring & instant search** — live directory/sidecar updates (`FSEvents` on macOS) and cross-root filename/folder search
 - **Supported formats** — major camera RAWs via LibRaw (`RAF`, `NEF`, `ARW`, `CR2`, `CR3`, `DNG`, etc.) plus `JPEG`, `PNG`, `HEIC`/`HEIF`/`HIF`, `TIFF`, and `PSD` (videos open in your external player; exact decoding/metadata support varies by format and OS)
 - **RAW+companion deduplication** — pairs RAW + `JPG`/`HEIC`/`HIF` into one card (`+JPG` badge) and moves, copies, or renames paired files and sidecars together
-- **Preview & full-width Grid views** — adjustable 1–3 column strip + dominant preview pane, or full-width adaptive Grid (`G`; double-click any photo to return to Preview)
-- **Memory-conscious zoom** — smooth wheel/pinch zoom and `1:1` inspection (`Z`); by default, `1:1` uses the best available embedded preview before falling back to half-size RAW decoding (pass `--full-demosaic` for full-sensor inspection)
-- **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, and reversible Trash on macOS (`Cmd+Z`)
+- **Preview & full-width Grid views** — adjustable 1–3 column strip + dominant preview pane, or full-width adaptive Grid (`G`; `Space` quick-look zoom overlay; double-click any photo to return to Preview)
+- **Memory-conscious zoom** — smooth wheel/pinch zoom and `1:1` inspection (`Z`); by default, `1:1` uses the best available embedded preview before falling back to half-size RAW decoding (pass `--full-demosaic` for full-sensor inspection; see [`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md) for current 40 MP+ memory bounds)
+- **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, off-UI-thread batch XMP write-back with progress/cancel, and reversible Trash on macOS (`Cmd+Z`)
 - **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
-- **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus pre-flight collision-checked batch rename
+- **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus background pre-flight collision-checked batch rename with reverse-order rollback on cancel/failure
 - **Native themes & bilingual UI** — Follow System / Dark / Light themes, built-in `English` & `简体中文`
 
 ## Measured Performance (`v0.1.0`)
@@ -50,6 +50,7 @@ Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifi
 | `A` / `X` (`Del`) | Approve (Green) / toggle Reject |
 | `Opt+1`–`5` / `Opt+6`–`0` / `Opt+X` | Filter by rating / color label / rejected |
 | `C` / `G` / `Z` | Toggle sidebar / toggle Grid & Preview / toggle `1:1` & Fit zoom |
+| `Space` | Quick-look zoom overlay in Grid (`←` `→` step, `Z`/double-click `1:1`, `Space`/`Esc` close) |
 | Wheel / Pinch / Drag / Double-click | Zoom / pan / toggle `1:1` (double-click in Grid opens Preview) |
 | `R` / `[` `]` / `K` / `Esc` | Fullscreen Review / prev & next group / keep focused & reject group / exit |
 | `Return` | Open selection in external editor |
@@ -124,11 +125,11 @@ To customize camera or lens display names locally, place an `exif_rules.json` fi
 ## Roadmap
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full product positioning, planned milestones, and explicit non-goals. Highlights:
-- **v0.2**: Grid `Space` floating quick-zoom preview, off-UI-thread batch XMP/rename, 40 MP+ `--full-demosaic` memory guardrails, GitHub Actions automated releases
+- **v0.2 *(in progress)***: Grid `Space` quick-zoom overlay, off-UI-thread batch XMP/rename, and GitHub Actions CI/release workflows are in place; 40 MP+ no-embedded-JPEG memory optimization remains open ([`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md))
 - **v0.3**: Windows / Linux runtime verification & native OS integration, Intel Mac verification
 - **v0.4**: Native macOS `AVFoundation` video playback & Metal HDR / EDR display verification
 
-*(Local macOS `.app` packaging is already available via `./scripts/bundle_macos.sh`.)*
+*(Local macOS `.app` packaging is available via `./scripts/bundle_macos.sh`; tag pushes `v*` trigger `.github/workflows/release.yml` for macOS `arm64` plus cross-compiled unverified Windows x64 GNU / Linux ARM64 GNU artifacts.)*
 
 ## Contributing
 

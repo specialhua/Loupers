@@ -175,13 +175,163 @@ fn exif_bar(ui: &mut Ui, p: &Photo, act: &mut Option<Action>) {
     }
 }
 
+pub enum NavTarget {
+    Root(usize),
+    Folder(PathBuf),
+    SearchHit(PathBuf),
+}
+
 impl App {
+    pub(crate) fn active_root_index(&self) -> Option<usize> {
+        if self.settings.last.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(exact) = self
+            .settings
+            .roots
+            .iter()
+            .position(|p| p == &self.settings.last)
+        {
+            return Some(exact);
+        }
+        self.settings
+            .roots
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| self.settings.last.starts_with(p))
+            .max_by_key(|(_, p)| p.components().count())
+            .map(|(i, _)| i)
+    }
+    pub(crate) fn add_root(&mut self, ctx: &Context, path: PathBuf) {
+        if self.sheet.has_job() {
+            return;
+        }
+        if let Ok(p) = path.canonicalize() {
+            if p.is_dir() && !self.settings.roots.contains(&p) {
+                self.settings.roots.push(p.clone());
+                self.lib.input.clear();
+                self.lib.root_states.insert(
+                    p.clone(),
+                    library::RootState {
+                        kind: library::SourceKind::Folder,
+                        volume: String::new(),
+                        online: Some(true),
+                    },
+                );
+                if let Some(w) = &mut self.lib.watcher {
+                    if let Err(e) = w.add(&p) {
+                        self.status = e.to_string()
+                    }
+                }
+                self.lib.refresh(ctx, &self.settings.roots);
+                self.lib.probe_roots(ctx, &self.settings.roots);
+                self.folder(p);
+                return;
+            }
+        }
+        self.status = self.lang().missing().into();
+    }
+    pub(crate) fn remove_root(&mut self, ctx: &Context, i: usize) {
+        if i >= self.settings.roots.len() || self.sheet.has_job() {
+            return;
+        }
+        let root = self.settings.roots.remove(i);
+        self.settings.sources.retain(|s| s.path != root);
+        self.lib.root_states.remove(&root);
+        if let Some(w) = &mut self.lib.watcher {
+            w.remove(&root)
+        }
+        self.lib.children.clear();
+        self.lib.index.retain(|(_, p)| !p.starts_with(&root));
+        self.lib.refresh(ctx, &self.settings.roots);
+        if self.settings.last == root || self.settings.last.starts_with(&root) {
+            let fallback = self
+                .settings
+                .roots
+                .iter()
+                .find(|r| {
+                    self.lib
+                        .root_states
+                        .get(*r)
+                        .is_some_and(library::RootState::is_online)
+                })
+                .or_else(|| {
+                    self.settings.roots.iter().find(|r| {
+                        !self
+                            .lib
+                            .root_states
+                            .get(*r)
+                            .is_some_and(library::RootState::is_offline)
+                    })
+                })
+                .or_else(|| self.settings.roots.first())
+                .cloned()
+                .unwrap_or_default();
+            self.folder(fallback);
+        }
+        self.save();
+    }
+    pub(crate) fn navigate(&mut self, ctx: &Context, target: NavTarget) {
+        if self.sheet.has_job() {
+            return;
+        }
+        match target {
+            NavTarget::Root(i) => {
+                if let Some(root) = self.settings.roots.get(i).cloned() {
+                    let was_offline = self
+                        .lib
+                        .root_states
+                        .get(&root)
+                        .is_some_and(library::RootState::is_offline);
+                    let exists = root.is_dir();
+                    if !exists {
+                        self.lib.root_states.entry(root.clone()).or_default().online = Some(false);
+                        if let Some(w) = &mut self.lib.watcher {
+                            w.remove(&root);
+                        }
+                        self.lib.children.clear();
+                    }
+                    self.folder(root);
+                    if !exists || was_offline {
+                        if !exists {
+                            self.status = self.lang().offline_folder().into();
+                        }
+                        self.lib.probe_roots(ctx, &self.settings.roots);
+                    }
+                }
+            }
+            NavTarget::Folder(p) => {
+                self.folder(p);
+            }
+            NavTarget::SearchHit(p) => {
+                if p.is_dir() {
+                    self.folder(p);
+                } else if p.is_file() {
+                    if let Some(parent) = p.parent() {
+                        self.folder(parent.to_owned());
+                        if let Some(i) = self
+                            .files
+                            .iter()
+                            .position(|f| f.path == p || f.companions.contains(&p))
+                        {
+                            self.select(i, Modifiers::NONE);
+                            self.scroll_to = Some(ScrollTo::Center);
+                        }
+                    }
+                } else {
+                    self.status = self.lang().missing().into();
+                }
+            }
+        }
+    }
     pub fn side(&mut self, ctx: &Context) {
         let pal = Palette::get(ctx);
         let l = self.lang();
-        let mut go = None;
+        let mut go: Option<NavTarget> = None;
         let mut add = None;
         let mut remove = None;
+        let mut refresh = false;
+        let current = self.active_root_index();
         SidePanel::left("roots")
             .resizable(false)
             .exact_width(if ctx.screen_rect().width() < 940. {
@@ -191,6 +341,9 @@ impl App {
             })
             .frame(Frame::new().inner_margin(Margin::ZERO).fill(pal.sidebar_bg))
             .show(ctx, |ui| {
+                if self.sheet.active() {
+                    ui.disable();
+                }
                 let count = self.settings.roots.len();
                 TopBottomPanel::bottom("sources")
                     .exact_height(chrome::BAR_HEIGHT)
@@ -201,14 +354,6 @@ impl App {
                             if icon(ui, Icon::Add, false, l.addroot()).clicked() && !self.auto {
                                 add = loupers_platform::pick()
                             }
-                            let current = self
-                                .settings
-                                .roots
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| self.settings.last.starts_with(p))
-                                .max_by_key(|(_, p)| p.components().count())
-                                .map(|(i, _)| i);
                             if ui
                                 .add_enabled_ui(current.is_some(), |ui| {
                                     icon(ui, Icon::Remove, false, l.remove())
@@ -255,6 +400,9 @@ impl App {
                                 if icon(ui, Icon::Prev, false, l.folders()).clicked() {
                                     self.sidebar = false
                                 }
+                                if icon(ui, Icon::Refresh, false, l.refresh_sources()).clicked() {
+                                    refresh = true;
+                                }
                             });
                         });
                         ui.add_space(8.);
@@ -277,7 +425,7 @@ impl App {
                                             .on_hover_text(path.display().to_string())
                                             .clicked()
                                         {
-                                            go = Some(path)
+                                            go = Some(NavTarget::SearchHit(path))
                                         }
                                     }
                                 });
@@ -288,12 +436,18 @@ impl App {
                             .id_salt("tree")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for p in &self.settings.roots {
+                                let fallback_state = library::RootState::default();
+                                for (idx, p) in self.settings.roots.iter().enumerate() {
                                     ui.add_space(4.);
-                                    library::tree(
+                                    let state =
+                                        self.lib.root_states.get(p).unwrap_or(&fallback_state);
+                                    library::root_tree(
                                         ui,
+                                        idx,
                                         p,
+                                        state,
                                         &self.settings.last,
+                                        l,
                                         &mut self.lib.children,
                                         &mut go,
                                     );
@@ -301,53 +455,19 @@ impl App {
                             });
                     });
             });
-        if self.auto {
-            return;
+        if refresh {
+            self.lib.children.clear();
+            self.lib.probe_roots(ctx, &self.settings.roots);
+            self.lib.refresh(ctx, &self.settings.roots);
         }
         if let Some(path) = add {
-            if let Ok(p) = path.canonicalize() {
-                if p.is_dir() && !self.settings.roots.contains(&p) {
-                    self.settings.roots.push(p.clone());
-                    self.lib.input.clear();
-                    if let Some(w) = &mut self.lib.watcher {
-                        if let Err(e) = w.add(&p) {
-                            self.status = e.to_string()
-                        }
-                    }
-                    self.lib.refresh(ctx, &self.settings.roots);
-                    go = Some(p)
-                }
-            } else {
-                self.status = l.missing().into()
-            }
+            self.add_root(ctx, path);
         }
         if let Some(i) = remove {
-            let root = self.settings.roots.remove(i);
-            if let Some(w) = &mut self.lib.watcher {
-                w.remove(&root)
-            }
-            self.lib.children.clear();
-            self.lib.index.retain(|(_, p)| !p.starts_with(&root));
-            self.lib.refresh(ctx, &self.settings.roots);
-            if self.settings.last.starts_with(&root) {
-                self.folder(self.settings.roots.first().cloned().unwrap_or_default())
-            }
-            self.save()
+            self.remove_root(ctx, i);
         }
-        if let Some(p) = go {
-            if p.is_dir() {
-                self.folder(p)
-            } else if let Some(parent) = p.parent() {
-                self.folder(parent.to_owned());
-                if let Some(i) = self
-                    .files
-                    .iter()
-                    .position(|f| f.path == p || f.companions.contains(&p))
-                {
-                    self.select(i, Modifiers::NONE);
-                    self.scroll_to = Some(ScrollTo::Center)
-                }
-            }
+        if let Some(target) = go {
+            self.navigate(ctx, target);
         }
     }
     pub fn strip_columns(&self, ctx: &Context) -> usize {
@@ -394,6 +514,9 @@ impl App {
             });
     }
     pub(super) fn single(&mut self, ui: &mut Ui, i: usize) {
+        self.render_single(ui, i, false);
+    }
+    fn render_single(&mut self, ui: &mut Ui, i: usize, quick: bool) {
         let ctx = ui.ctx().clone();
         let pal = Palette::get(&ctx);
         let l = self.lang();
@@ -401,7 +524,7 @@ impl App {
         let id = self.ids[i];
         let video = p.video;
         let loaded = self.textures.full(id).map(|(v, _)| v);
-        TopBottomPanel::bottom("readout")
+        TopBottomPanel::bottom(if quick { "quick-readout" } else { "readout" })
             .default_height(62.)
             .frame(
                 Frame::new()
@@ -436,9 +559,19 @@ impl App {
             .textures
             .get((id, PREVIEW))
             .or_else(|| self.textures.get((id, THUMB)));
+        let (zoom_val, pan_val) = if quick {
+            (&mut self.quick.zoom, &mut self.quick.pan)
+        } else {
+            (&mut self.zoom, &mut self.pan)
+        };
+        let mut toggled = false;
         if response.double_clicked() {
-            self.zoom = if self.zoom == 1. { 0. } else { 1. };
-            self.pan = Vec2::ZERO
+            *zoom_val = if *zoom_val == 1. { 0. } else { 1. };
+            *pan_val = Vec2::ZERO;
+            toggled = true;
+        }
+        if quick && toggled {
+            self.quick.ignore_scroll = true;
         }
         let full = self.textures.full(id);
         let Some(s) = full
@@ -448,22 +581,56 @@ impl App {
             return;
         };
         let base = fit(r, s);
-        let mut z = if self.zoom == 0. {
+        let zoom_cur = if quick { self.quick.zoom } else { self.zoom };
+        let mut z = if zoom_cur == 0. {
             (s.x / base.width() / ctx.pixels_per_point()).max(1.)
         } else {
-            self.zoom
+            zoom_cur
         };
-        if response.hovered() {
-            let scale = ctx.input(|i| (i.smooth_scroll_delta.y * 0.005).exp() * i.zoom_delta());
-            if scale != 1. {
-                z = (z * scale).clamp(1., 32.);
-                self.zoom = z
+        let (has_wheel, smooth_y, raw_y, pinch) = ctx.input(|i| {
+            let wheel = i
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::MouseWheel { .. }));
+            (
+                wheel,
+                i.smooth_scroll_delta.y,
+                i.raw_scroll_delta.y,
+                i.zoom_delta(),
+            )
+        });
+        let mut scroll_y = smooth_y;
+        if quick && self.quick.ignore_scroll {
+            if has_wheel {
+                self.quick.ignore_scroll = false;
+                scroll_y = raw_y;
+            } else if smooth_y.abs() < 0.01 {
+                self.quick.ignore_scroll = false;
+                scroll_y = 0.;
+            } else {
+                scroll_y = 0.;
             }
         }
-        self.pan += response.drag_delta();
+        if response.hovered() && !toggled {
+            let scale = (scroll_y * 0.005).exp() * pinch;
+            if scale != 1. {
+                z = (z * scale).clamp(1., 32.);
+                if quick {
+                    self.quick.zoom = z;
+                } else {
+                    self.zoom = z;
+                }
+            }
+        }
+        let pan_val = if quick {
+            &mut self.quick.pan
+        } else {
+            &mut self.pan
+        };
+        *pan_val += response.drag_delta();
         let limit = ((base.size() * z - r.size()) * 0.5).max(Vec2::ZERO);
-        self.pan = self.pan.clamp(-limit, limit);
-        let dest = Rect::from_center_size(r.center() + self.pan, base.size() * z);
+        *pan_val = pan_val.clamp(-limit, limit);
+        let dest = Rect::from_center_size(r.center() + *pan_val, base.size() * z);
         if let Some((_, tiles)) = full {
             for (part, tex) in tiles {
                 let tile = Rect::from_min_size(
@@ -490,11 +657,135 @@ impl App {
                     visible.size() / dest.size() * map.size(),
                 );
                 painter.rect_stroke(part, 0., Stroke::new(1_f32, pal.accent), StrokeKind::Inside);
-                let scrub = ui.interact(map, ui.id().with("zoom-map"), Sense::click_and_drag());
+                let scrub = ui.interact(
+                    map,
+                    ui.id()
+                        .with(if quick { "quick-zoom-map" } else { "zoom-map" }),
+                    Sense::click_and_drag(),
+                );
                 if let Some(pt) = scrub.interact_pointer_pos() {
-                    self.pan = (map.center() - pt) / map.size() * dest.size()
+                    let next_pan = (map.center() - pt) / map.size() * dest.size();
+                    if quick {
+                        self.quick.pan = next_pan;
+                    } else {
+                        self.pan = next_pan;
+                    }
                 }
             }
+        }
+    }
+    pub fn quick_look(&mut self, ctx: &Context, viewport: Rect) {
+        let Some(i) = self.quick.photo else {
+            return;
+        };
+        if i >= self.files.len() || self.mode() != ViewMode::Grid {
+            self.close_quick_look();
+            return;
+        }
+        let pal = Palette::get(ctx);
+        let l = self.lang();
+        let pos = self.order.iter().position(|&x| x == i);
+        let Some(pos) = pos else {
+            self.close_quick_look();
+            return;
+        };
+        let total = self.order.len();
+        let name = self.files[i].name();
+        let card = viewport.shrink2(vec2(
+            (viewport.width() * 0.035).clamp(12., 32.),
+            (viewport.height() * 0.035).clamp(10., 24.),
+        ));
+        let mut close = false;
+        let mut step = 0isize;
+        Area::new(Id::new("quick-look"))
+            .order(Order::Middle)
+            .fixed_pos(viewport.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.expand_to_include_rect(viewport);
+                ui.set_clip_rect(viewport);
+                let scrim = ui.interact(
+                    viewport,
+                    ui.id().with("quick-scrim"),
+                    Sense::click_and_drag(),
+                );
+                let backdrop = Color32::from_rgba_unmultiplied(
+                    pal.canvas_bg.r(),
+                    pal.canvas_bg.g(),
+                    pal.canvas_bg.b(),
+                    224,
+                );
+                ui.painter().rect_filled(viewport, 0., backdrop);
+                if scrim.clicked()
+                    && scrim
+                        .interact_pointer_pos()
+                        .is_some_and(|pt| !card.contains(pt))
+                {
+                    close = true;
+                }
+                ui.painter().rect_filled(card, 8., pal.canvas_bg);
+                ui.painter().rect_stroke(
+                    card,
+                    8.,
+                    Stroke::new(1_f32, pal.border),
+                    StrokeKind::Outside,
+                );
+                let inner = card.shrink(1.);
+                ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+                    ui.set_clip_rect(inner);
+                    if self.sheet.active() {
+                        ui.disable();
+                    }
+                    TopBottomPanel::top("quick-header")
+                        .exact_height(36.)
+                        .frame(
+                            Frame::new()
+                                .fill(pal.bar_bg)
+                                .inner_margin(Margin::symmetric(12, 4)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Label::new(RichText::new(&name).strong().size(13.)).truncate(),
+                                )
+                                .on_hover_text(&name);
+                                ui.label(
+                                    RichText::new(format!("{} / {}", pos + 1, total))
+                                        .size(12.)
+                                        .color(pal.text_secondary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon(ui, Icon::Close, false, l.close_quick()).clicked() {
+                                        close = true;
+                                    }
+                                    if ui
+                                        .add_enabled_ui(pos + 1 < total, |ui| {
+                                            icon(ui, Icon::Next, false, l.next())
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        step = 1;
+                                    }
+                                    if ui
+                                        .add_enabled_ui(pos > 0, |ui| {
+                                            icon(ui, Icon::Prev, false, l.previous())
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        step = -1;
+                                    }
+                                });
+                            });
+                        });
+                    self.render_single(ui, i, true);
+                });
+            });
+        if close {
+            self.close_quick_look();
+        } else if step != 0 {
+            self.step_quick_look(step);
         }
     }
     pub fn grid(&mut self, ctx: &Context, offset: Option<f32>) -> bool {
@@ -584,17 +875,40 @@ impl App {
                     }
                     start = end
                 }
+                if !self.quick.is_open() && self.grid_ignore_scroll {
+                    let (has_wheel, smooth_sq) = ctx.input(|i| {
+                        let wheel = i
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, Event::MouseWheel { .. }));
+                        (wheel, i.smooth_scroll_delta.length_sq())
+                    });
+                    if has_wheel {
+                        self.grid_ignore_scroll = false;
+                        ctx.input_mut(|i| i.smooth_scroll_delta = i.raw_scroll_delta);
+                    } else if smooth_sq < 1e-4 {
+                        self.grid_ignore_scroll = false;
+                    } else {
+                        ctx.input_mut(|i| {
+                            i.smooth_scroll_delta = Vec2::ZERO;
+                            i.raw_scroll_delta = Vec2::ZERO;
+                        });
+                    }
+                }
                 let mut area = ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .enable_scrolling(self.bench.is_none())
+                    .enable_scrolling(self.bench.is_none() && !self.quick.is_open())
                     .id_salt(salt);
                 let mut minimap = None;
                 if groups.len() > 1 {
                     let r = ui.available_rect_before_wrap();
                     let strip = Rect::from_min_max(pos2(r.max.x - 10., r.min.y), r.max);
-                    let resp = ui.interact(strip, ui.id().with("dates"), Sense::click_and_drag());
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        target = Some((p.y - strip.top()) / strip.height() * y - height * 0.5)
+                    if !self.quick.is_open() {
+                        let resp =
+                            ui.interact(strip, ui.id().with("dates"), Sense::click_and_drag());
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            target = Some((p.y - strip.top()) / strip.height() * y - height * 0.5)
+                        }
                     }
                     minimap = Some(strip);
                     area = area.max_width(r.width() - 14.)
@@ -767,7 +1081,7 @@ impl App {
                 COLORS[0],
             );
         }
-        if self.bench.is_some() {
+        if self.bench.is_some() || self.quick.is_open() {
             return;
         }
         if resp.double_clicked() && self.mode() == ViewMode::Grid {

@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pattern {
     pub prefix: String,
@@ -146,15 +146,36 @@ fn key(p: &Path) -> String {
 fn taken(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok() || !matches!(p.try_exists(), Ok(false))
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Row {
     pub moves: Vec<Move>,
     pub conflict: bool,
 }
-pub fn preview(files: &[Photo], pat: &Pattern) -> io::Result<Vec<Row>> {
+#[derive(Default, Clone, Debug)]
+pub struct PreviewProgress {
+    pub checked: usize,
+    pub total: usize,
+    pub cancelled: bool,
+}
+pub fn preview_cancellable(
+    files: &[Photo],
+    pat: &Pattern,
+    stop: &AtomicBool,
+    mut report: impl FnMut(&PreviewProgress),
+) -> io::Result<Option<Vec<Row>>> {
     let mut seen = std::collections::HashMap::new();
-    let mut rows: Vec<Row> = vec![];
+    let mut rows: Vec<Row> = Vec::with_capacity(files.len());
+    let mut state = PreviewProgress {
+        checked: 0,
+        total: files.len(),
+        cancelled: false,
+    };
     for (i, p) in files.iter().enumerate() {
+        if stop.load(Ordering::Acquire) {
+            state.cancelled = true;
+            report(&state);
+            return Ok(None);
+        }
         let moves = targets(p, &pat.base(p, i)?, p.path.parent().unwrap(), false)?;
         let mut conflict = false;
         for (from, to) in &moves {
@@ -170,9 +191,37 @@ pub fn preview(files: &[Photo], pat: &Pattern) -> io::Result<Vec<Row>> {
                 }
             }
         }
-        rows.push(Row { moves, conflict })
+        rows.push(Row { moves, conflict });
+        state.checked = i + 1;
+        report(&state);
     }
-    Ok(rows)
+    Ok(Some(rows))
+}
+pub fn preview(files: &[Photo], pat: &Pattern) -> io::Result<Vec<Row>> {
+    Ok(preview_cancellable(files, pat, &AtomicBool::new(false), |_| {})?.unwrap_or_default())
+}
+#[derive(Default, Clone, Debug)]
+pub struct RenameProgress {
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+    pub rolling_back: bool,
+}
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct RenameOutcome {
+    pub renamed: usize,
+    pub cancelled: bool,
+    pub error: Option<String>,
+    pub rollback_errors: Vec<String>,
+}
+fn rollback(completed: &[Move], mv: Exclusive) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (src, dst) in completed.iter().rev() {
+        if let Err(e) = mv(dst, src) {
+            errors.push(format!("{} → {} • {e}", dst.display(), src.display()));
+        }
+    }
+    errors
 }
 // Commit only after full preflight. Restore in reverse order with the same
 // no-replace primitive, including when an external writer races the preflight.
@@ -180,15 +229,106 @@ fn commit(moves: &[Move], mv: Exclusive) -> io::Result<()> {
     for (i, (src, dst)) in moves.iter().enumerate() {
         if let Err(e) = mv(src, dst) {
             let mut errors = vec![format!("{} → {} • {e}", src.display(), dst.display())];
-            for (a, b) in moves[..i].iter().rev() {
-                if let Err(e) = mv(b, a) {
-                    errors.push(format!("Rollback {} → {} • {e}", b.display(), a.display()))
-                }
+            for r in rollback(&moves[..i], mv) {
+                errors.push(format!("Rollback {r}"));
             }
             return Err(io::Error::other(errors.join("\n")));
         }
     }
     Ok(())
+}
+pub fn rename_cancellable(
+    files: &[Photo],
+    pat: &Pattern,
+    stop: &AtomicBool,
+    mv: Exclusive,
+    mut report: impl FnMut(&RenameProgress),
+) -> RenameOutcome {
+    let mut state = RenameProgress {
+        done: 0,
+        total: files.len(),
+        current: String::new(),
+        rolling_back: false,
+    };
+    let rows = match preview_cancellable(files, pat, stop, |_| {}) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => {
+            return RenameOutcome {
+                cancelled: true,
+                ..Default::default()
+            }
+        }
+        Err(e) => {
+            return RenameOutcome {
+                error: Some(e.to_string()),
+                ..Default::default()
+            }
+        }
+    };
+    if rows.iter().any(|row| row.conflict) {
+        return RenameOutcome {
+            error: Some(io::Error::from(io::ErrorKind::AlreadyExists).to_string()),
+            ..Default::default()
+        };
+    }
+    let mut completed: Vec<Move> = Vec::new();
+    let mut renamed = 0usize;
+    for (i, row) in rows.into_iter().enumerate() {
+        if stop.load(Ordering::Acquire) {
+            state.rolling_back = true;
+            report(&state);
+            let rollback_errors = rollback(&completed, mv);
+            return RenameOutcome {
+                renamed: 0,
+                cancelled: true,
+                error: None,
+                rollback_errors,
+            };
+        }
+        state.current = files[i].name();
+        report(&state);
+        let mut moved_any = false;
+        for (src, dst) in row.moves {
+            if src == dst {
+                continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                state.rolling_back = true;
+                report(&state);
+                let rollback_errors = rollback(&completed, mv);
+                return RenameOutcome {
+                    renamed: 0,
+                    cancelled: true,
+                    error: None,
+                    rollback_errors,
+                };
+            }
+            if let Err(e) = mv(&src, &dst) {
+                state.rolling_back = true;
+                report(&state);
+                let rollback_errors = rollback(&completed, mv);
+                return RenameOutcome {
+                    renamed: 0,
+                    cancelled: false,
+                    error: Some(format!("{} → {} • {e}", src.display(), dst.display())),
+                    rollback_errors,
+                };
+            }
+            completed.push((src, dst));
+            moved_any = true;
+        }
+        if moved_any {
+            renamed += 1;
+        }
+        state.done = i + 1;
+        report(&state);
+    }
+    RenameOutcome {
+        renamed,
+        cancelled: false,
+        error: None,
+        rollback_errors: Vec::new(),
+    }
 }
 pub fn rename(files: &[Photo], pat: &Pattern, mv: Exclusive) -> io::Result<()> {
     let rows = preview(files, pat)?;

@@ -1,10 +1,27 @@
 use super::*;
 use lru::LruCache;
 pub const CAP: usize = 16 << 20;
+pub const PREVIEW_CAP: usize = 24 << 20;
+/// Multi-photo FullRes texture residency budget (e.g. up to 4x 13 MP or 2x 26 MP).
+pub const FULL_CAP: usize = 256 << 20;
+/// Explicit single-photo exception ceiling (~134 MP RGBA) when no other FullRes is resident.
+pub const FULL_SINGLE_MAX: usize = 512 << 20;
+const UPLOAD_PIXELS_PER_FRAME: usize = 1 << 20;
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartFull {
+    Accepted { evicted: Vec<PhotoId> },
+    Deferred,
+    ExceedsSingleLimit(usize),
+}
 struct Upload {
     id: PhotoId,
     img: DecodedImage,
     y: usize,
+    tiles: Vec<(Rect, TextureHandle)>,
+}
+struct FullEntry {
+    size: Vec2,
+    bytes: usize,
     tiles: Vec<(Rect, TextureHandle)>,
 }
 pub struct Textures {
@@ -15,7 +32,9 @@ pub struct Textures {
     pub peak: usize,
     previews: LruCache<Key, TextureHandle>,
     preview_bytes: usize,
-    full: HashMap<PhotoId, (Vec2, Vec<(Rect, TextureHandle)>)>,
+    full: LruCache<PhotoId, FullEntry>,
+    full_bytes: usize,
+    full_peak_bytes: usize,
 }
 impl Default for Textures {
     fn default() -> Self {
@@ -27,7 +46,9 @@ impl Default for Textures {
             peak: 0,
             previews: LruCache::unbounded(),
             preview_bytes: 0,
-            full: HashMap::new(),
+            full: LruCache::unbounded(),
+            full_bytes: 0,
+            full_peak_bytes: 0,
         }
     }
 }
@@ -55,7 +76,7 @@ impl Textures {
     pub fn has(&self, k: Key) -> bool {
         match k.1 {
             THUMB => self.items.contains(&k),
-            FULL => self.full.contains_key(&k.0),
+            FULL => self.full.contains(&k.0),
             _ => self.previews.contains(&k),
         }
     }
@@ -71,21 +92,87 @@ impl Textures {
         if self.upload.as_ref().is_some_and(|u| !ids.contains(&u.id)) {
             self.upload = None
         }
-        self.full.retain(|k, _| ids.contains(k))
+        let drop_ids: Vec<_> = self
+            .full
+            .iter()
+            .filter_map(|(&k, _)| (!ids.contains(&k)).then_some(k))
+            .collect();
+        for id in drop_ids {
+            if let Some(entry) = self.full.pop(&id) {
+                self.full_bytes = self.full_bytes.saturating_sub(entry.bytes);
+            }
+        }
     }
     pub fn full(&self, id: PhotoId) -> Option<(Vec2, &[(Rect, TextureHandle)])> {
-        self.full.get(&id).map(|x| (x.0, x.1.as_slice()))
+        self.full.peek(&id).map(|x| (x.size, x.tiles.as_slice()))
+    }
+    pub fn full_bytes(&self) -> usize {
+        self.full_bytes
+    }
+    pub fn full_peak_bytes(&self) -> usize {
+        self.full_peak_bytes
     }
     pub fn uploading(&self) -> bool {
         self.upload.is_some()
     }
-    pub fn start_full(&mut self, id: PhotoId, img: DecodedImage) {
+    fn evict_lru_except(&mut self, keep: Option<PhotoId>, incoming: usize) -> Vec<PhotoId> {
+        let mut evicted = Vec::new();
+        while self.full_bytes.saturating_add(incoming) > FULL_CAP {
+            let candidate = self
+                .full
+                .iter()
+                .rev()
+                .find_map(|(&k, _)| (Some(k) != keep).then_some(k));
+            let Some(victim) = candidate else {
+                break;
+            };
+            if let Some(entry) = self.full.pop(&victim) {
+                self.full_bytes = self.full_bytes.saturating_sub(entry.bytes);
+                evicted.push(victim);
+            }
+        }
+        evicted
+    }
+    pub fn start_full(
+        &mut self,
+        id: PhotoId,
+        img: DecodedImage,
+        protected: Option<PhotoId>,
+    ) -> StartFull {
+        let incoming = (img.width as usize)
+            .saturating_mul(img.height as usize)
+            .saturating_mul(4);
+        if incoming > FULL_SINGLE_MAX {
+            return StartFull::ExceedsSingleLimit(incoming);
+        }
+        let existing_bytes = self.full.peek(&id).map_or(0, |e| e.bytes);
+        let projected = self.full_bytes.saturating_sub(existing_bytes);
+        // If another tile is currently focused/protected, never evict it for an
+        // unfocused tile; defer the unfocused tile so Compare stays on Preview
+        // instead of entering an infinite evict/re-decode loop.
+        if let Some(prot) = protected.filter(|&p| p != id) {
+            if let Some(prot_entry) = self.full.peek(&prot) {
+                if prot_entry.bytes.saturating_add(incoming) > FULL_CAP {
+                    return StartFull::Deferred;
+                }
+            }
+        }
+        if let Some(old) = self.full.pop(&id) {
+            self.full_bytes = self.full_bytes.saturating_sub(old.bytes);
+        }
+        let evicted = if projected.saturating_add(incoming) > FULL_CAP {
+            let keep = protected.filter(|&p| p != id);
+            self.evict_lru_except(keep, incoming)
+        } else {
+            Vec::new()
+        };
         self.upload = Some(Upload {
             id,
             img,
             y: 0,
             tiles: Vec::new(),
         });
+        StartFull::Accepted { evicted }
     }
     pub fn pump(&mut self, ctx: &Context) {
         let Some(mut pending) = self.upload.take() else {
@@ -94,10 +181,12 @@ impl Textures {
         let img = &pending.img;
         let (w, h) = (img.width as usize, img.height as usize);
         let side = ctx.input(|i| i.max_texture_side).max(1);
-        // Bound each frame's egui texture delta to 8 MiB. Convert directly
+        // Bound each frame's egui texture delta to 4 MiB. Convert directly
         // from source rows, with no separate RGBA scratch tile.
         let y = pending.y;
-        let th = (h - y).min(side).min(((2 << 20) / w).max(1));
+        let th = (h - y)
+            .min(side)
+            .min((UPLOAD_PIXELS_PER_FRAME / w.max(1)).max(1));
         for x in (0..w).step_by(side) {
             let tw = (w - x).min(side);
             let mut pixels = Vec::with_capacity(tw * th);
@@ -130,8 +219,19 @@ impl Textures {
             self.upload = Some(pending);
             ready(ctx)
         } else {
-            self.full
-                .insert(pending.id, (vec2(w as f32, h as f32), pending.tiles));
+            let bytes: usize = pending.tiles.iter().map(|(_, t)| t.byte_size()).sum();
+            if let Some(old) = self.full.put(
+                pending.id,
+                FullEntry {
+                    size: vec2(w as f32, h as f32),
+                    bytes,
+                    tiles: pending.tiles,
+                },
+            ) {
+                self.full_bytes = self.full_bytes.saturating_sub(old.bytes);
+            }
+            self.full_bytes += bytes;
+            self.full_peak_bytes = self.full_peak_bytes.max(self.full_bytes);
         }
     }
     pub fn put(&mut self, ctx: &Context, k: Key, size: [usize; 2], b: &[u8]) {
@@ -168,7 +268,7 @@ impl Textures {
         let (cache, used, limit) = if k.1 == THUMB {
             (&mut self.items, &mut self.bytes, CAP)
         } else {
-            (&mut self.previews, &mut self.preview_bytes, 48 << 20)
+            (&mut self.previews, &mut self.preview_bytes, PREVIEW_CAP)
         };
         if b.len() > limit {
             return;
@@ -183,8 +283,10 @@ impl Textures {
     }
     pub fn clear(&mut self) {
         let peak = self.peak;
+        let full_peak = self.full_peak_bytes;
         *self = Self::default();
-        self.peak = peak
+        self.peak = peak;
+        self.full_peak_bytes = full_peak;
     }
 }
 #[test]
@@ -216,4 +318,76 @@ fn wide_grid_keeps_visible_textures_resident() {
     }
     assert!(t.peak <= CAP);
     assert!((0..180).all(|i| t.has((i, THUMB))));
+}
+
+#[test]
+fn full_texture_budget_and_single_exception_policy() {
+    let ctx = Context::default();
+    let mut t = Textures::default();
+    let make = |w: u32, h: u32| DecodedImage {
+        width: w,
+        height: h,
+        rgba8: vec![255; (w * h * 4) as usize],
+    };
+    let finish = |t: &mut Textures| {
+        while t.uploading() {
+            t.pump(&ctx);
+        }
+    };
+
+    // 1. Multi-photo LRU eviction stays within FULL_CAP (256 MiB).
+    for id in 1..=8 {
+        let res = t.start_full(id, make(4096, 2560), Some(id));
+        assert!(matches!(res, StartFull::Accepted { .. }));
+        finish(&mut t);
+        assert!(t.has((id, FULL)));
+        assert!(t.full_bytes() <= FULL_CAP);
+    }
+    assert!(t.full_peak_bytes() <= FULL_CAP);
+    assert!(!t.has((1, FULL)));
+    assert!(t.has((8, FULL)));
+    t.release_full(&[]);
+    assert_eq!(t.full_bytes(), 0);
+
+    // 2. Two 40 MP (~163 MB) tiles: focused tile 10 stays protected; unfocused tile 11 is deferred.
+    assert_eq!(
+        t.start_full(10, make(8000, 5100), Some(10)),
+        StartFull::Accepted { evicted: vec![] }
+    );
+    finish(&mut t);
+    assert_eq!(
+        t.start_full(11, make(8000, 5100), Some(10)),
+        StartFull::Deferred
+    );
+    assert!(t.has((10, FULL)) && !t.has((11, FULL)));
+    // Focusing tile 11 evicts tile 10 cleanly and reports evicted=[10].
+    assert_eq!(
+        t.start_full(11, make(8000, 5100), Some(11)),
+        StartFull::Accepted { evicted: vec![10] }
+    );
+    finish(&mut t);
+    assert!(!t.has((10, FULL)) && t.has((11, FULL)));
+    t.release_full(&[]);
+
+    // 3. Explicit single-image exception (> FULL_CAP, <= FULL_SINGLE_MAX) is allowed when alone,
+    // while > FULL_SINGLE_MAX is rejected explicitly rather than silently dropped.
+    assert_eq!(
+        t.start_full(20, make(10000, 7000), Some(20)), // 280 MB (> 256 MiB, <= 512 MiB)
+        StartFull::Accepted { evicted: vec![] }
+    );
+    finish(&mut t);
+    assert!(t.has((20, FULL)));
+    t.release_full(&[]);
+    assert_eq!(
+        t.start_full(
+            21,
+            DecodedImage {
+                width: 16384,
+                height: 16384,
+                rgba8: vec![],
+            },
+            Some(21),
+        ),
+        StartFull::ExceedsSingleLimit(16384 * 16384 * 4)
+    );
 }

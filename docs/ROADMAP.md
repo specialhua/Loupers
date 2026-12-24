@@ -30,11 +30,11 @@
 
 ## Planned Milestones
 
-### `v0.2` — Culling Ergonomics, Scalability & Automated Releases
-1. **Grid Spacebar quick-zoom overlay**: Pressing `Space` in full-width Grid mode opens a floating preview overlay with instant zoom/pan inspection without leaving Grid context.
-2. **Off-UI-thread batch XMP & rename**: Move large-batch XMP write-back and batch rename onto background workers with progress and cancellation so tagging/renaming thousands of photos never stalls the UI thread.
-3. **40 MP+ full-sensor demosaic memory testing & guardrails**: Benchmark `--full-demosaic` on 40 MP+ RAW samples and enforce explicit memory bounds / tile eviction if needed.
-4. **GitHub Actions CI & automated releases**: Automated lint/test workflows plus prebuilt release artifacts (macOS `.app` / `.zip`, cross-compiled artifacts).
+### `v0.2` — Culling Ergonomics, Scalability & Automated Releases *(In Progress)*
+1. **[Done] Grid Spacebar quick-zoom overlay**: Pressing `Space` in full-width Grid mode opens a floating preview overlay with `1:1`/wheel/pinch zoom, pan, `←`/`→` stepping, and single-photo culling without disturbing Grid selection, scroll position, filters, or fixed chrome.
+2. **[Done] Off-UI-thread batch XMP & rename**: Large-batch XMP write-back (rating/label/persisted reject), rename preflight, and batch rename execution run on background workers with progress, cancellation, partial-save/reverse-rollback reporting, and coalesced watcher updates.
+3. **[In Progress — Functional Guardrails Done, 40 MP+ RSS Gate Open] 40 MP+ full-sensor demosaic memory testing & guardrails**: Multi-RAW & `--full-demosaic` zoom benchmark, single-allocation LibRaw RGBA output, preview concurrency bounds, and Compare `FullRes` anti-thrash/budget policy are implemented; 40 MP+ no-embedded-JPEG `wgpu` peak RSS still exceeds the `400 MB` release gate (see [`docs/M3.3-MEMORY.md`](M3.3-MEMORY.md)).
+4. **[Done] GitHub Actions CI & automated releases**: PR/`main` CI (`.github/workflows/ci.yml` — `fmt`, `clippy`, `--locked` tests, macOS `wgpu`/`glow` builds `< 15 MB`) and tag-triggered releases (`.github/workflows/release.yml` — macOS `arm64` `.app`/`.zip`, plus cross-compiled Windows x64 GNU & Linux arm64 GNU artifacts explicitly marked unverified on target OS).
 
 ### `v0.3` — Cross-Platform Runtime Parity
 5. **Windows & Linux runtime verification and native OS integration**:

@@ -56,6 +56,22 @@ impl Lang {
             Self::ZhHans => ["红", "黄", "绿", "蓝", "紫"],
         }
     }
+    pub fn source_kind(self, kind: library::SourceKind) -> &'static str {
+        match kind {
+            library::SourceKind::Internal => self.src_internal(),
+            library::SourceKind::External => self.src_external(),
+            library::SourceKind::SdCard => self.src_sd(),
+            library::SourceKind::Removable => self.src_removable(),
+            library::SourceKind::Network => self.src_network(),
+            library::SourceKind::Folder => self.src_folder(),
+        }
+    }
+    pub fn source_kind_full(self, kind: library::SourceKind) -> &'static str {
+        match kind {
+            library::SourceKind::Removable => self.src_removable_full(),
+            other => self.source_kind(other),
+        }
+    }
 }
 strings! {
     folders => ("Folders","文件夹"),
@@ -162,4 +178,29 @@ strings! {
     preview => ("Preview","预览"),
     custom => ("Custom","自定义"),
     busy => ("Reading metadata…","正在读取元数据…"),
+    updating_xmp => ("Updating metadata…","正在写入元数据…"),
+    saved => ("Saved","已保存"),
+    failed_count => ("Failed","失败"),
+    checking_names => ("Checking names…","正在预检文件名…"),
+    renaming => ("Renaming…","正在重命名…"),
+    cancelling => ("Cancelling…","正在取消…"),
+    rolling_back => ("Rolling back…","正在回滚…"),
+    rolled_back => ("Rolled back","已回滚"),
+    rollback_failed => ("Rollback failed","回滚失败"),
+    quick_look => ("Quick look  Space","空格快览  Space"),
+    close_quick => ("Close  Space / Esc","关闭  Space / Esc"),
+    src_internal => ("Built-in","内置"),
+    src_external => ("External","外接"),
+    src_sd => ("SD Card","SD 卡"),
+    src_removable => ("Removable","可移除"),
+    src_removable_full => ("Removable / Card","可移除 / 存储卡"),
+    src_network => ("Network","网络"),
+    src_folder => ("Folder","目录"),
+    offline => ("Offline","离线"),
+    online => ("Online","在线"),
+    refresh_sources => ("Refresh sources","刷新来源"),
+    source_label => ("Source","来源"),
+    volume_label => ("Volume","卷名"),
+    status_label => ("Status","状态"),
+    offline_folder => ("Source is offline or unavailable","该来源离线或不可用"),
 }

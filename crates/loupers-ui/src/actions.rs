@@ -15,6 +15,7 @@ pub enum Action {
     Open,
     SelectAll,
     Grid,
+    QuickLook,
     Sidebar,
     Zoom,
     Move(isize),
@@ -62,6 +63,7 @@ fn binding(k: KeyCode, m: Modifiers, cols: usize) -> Option<Action> {
         X | Backspace | Delete => Reject,
         Minus => Label(None),
         G => Grid,
+        Space if !m.shift && !m.ctrl => QuickLook,
         C => Sidebar,
         Z => Zoom,
         Enter => Open,
@@ -71,6 +73,10 @@ fn binding(k: KeyCode, m: Modifiers, cols: usize) -> Option<Action> {
 use eframe::egui::Key as KeyCode;
 impl App {
     pub fn shortcuts(&mut self, ctx: &Context) {
+        if self.sheet.active() || ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
+            return;
+        }
+        let cols = if self.quick.is_open() { 0 } else { self.cols };
         let list = ctx.input(|i| {
             i.events
                 .iter()
@@ -84,9 +90,9 @@ impl App {
                         ..
                     } = e
                     {
-                        let a = binding(*key, *modifiers, self.cols)
-                            .or_else(|| binding((*physical_key)?, *modifiers, self.cols))?;
-                        (!repeat || matches!(a, Move(_))).then_some(a)
+                        let a = binding(*key, *modifiers, cols)
+                            .or_else(|| binding((*physical_key)?, *modifiers, cols))?;
+                        (!repeat || matches!(a, Move(d) if d != 0)).then_some(a)
                     } else {
                         None
                     }
@@ -105,6 +111,39 @@ impl App {
         self.ctx.request_repaint()
     }
     pub fn act(&mut self, action: Action) {
+        if self.sheet.has_job() {
+            return;
+        }
+        if let Some(photo) = self.quick.photo {
+            match action {
+                QuickLook | EscapeReview => {
+                    self.close_quick_look();
+                    return;
+                }
+                Move(delta) if delta == -1 || delta == 1 => {
+                    self.step_quick_look(delta);
+                    return;
+                }
+                Zoom => {
+                    self.quick.zoom = if self.quick.zoom == 1. { 0. } else { 1. };
+                    self.quick.pan = Vec2::ZERO;
+                    self.quick.ignore_scroll = true;
+                    self.ctx.request_repaint();
+                    return;
+                }
+                Rate(_) | Label(_) | Reject => {
+                    self.apply_action(action, vec![photo]);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if action == QuickLook {
+            if self.mode() == ViewMode::Grid {
+                self.open_quick_look();
+            }
+            return;
+        }
         if self.review.open
             && !matches!(
                 action,
@@ -168,7 +207,7 @@ impl App {
             return;
         }
         match action {
-            Keep | Prev | Next | Review | EscapeReview => unreachable!(),
+            Keep | Prev | Next | Review | EscapeReview | QuickLook => unreachable!(),
             Move(delta) => {
                 if self.order.is_empty() {
                     return;
@@ -185,6 +224,7 @@ impl App {
             SelectAll => self.selection.all(&self.order),
             Sidebar => self.sidebar = !self.sidebar,
             Grid => {
+                self.close_quick_look();
                 self.settings.compact = !self.settings.compact;
                 self.review.hover = None;
                 if self.mode() == ViewMode::Grid {
@@ -208,44 +248,58 @@ impl App {
                 }
             }
             Rate(_) | Label(_) | Reject => {
+                if targets.is_empty() {
+                    return;
+                }
                 let lang = self.lang();
                 let clear = targets.iter().all(|&i| match action {
                     Rate(r) => self.files[i].marks.rating == r,
                     Label(n) => color(&self.files[i].marks.label) == n,
                     _ => false,
                 });
-                for i in targets {
-                    let p = &mut self.files[i];
-                    let result = (|| {
-                        let mut marks = xmp::read(&p.path, &Host)?;
-                        match action {
-                            Rate(r) => marks.rating = if clear { 0 } else { r },
-                            Reject => marks.rating = if p.rejected { 0 } else { -1 },
-                            Label(idx) => {
-                                marks.label = idx
-                                    .filter(|_| !clear)
-                                    .map(|i| LABELS[i].to_string())
-                                    .unwrap_or_default()
+                let op = match action {
+                    Rate(r) => sheet::XmpOp::Rate(if clear { 0 } else { r }),
+                    Reject => sheet::XmpOp::Reject,
+                    Label(idx) => sheet::XmpOp::Label(
+                        idx.filter(|_| !clear)
+                            .map(|i| LABELS[i].to_string())
+                            .unwrap_or_default(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let items: Vec<_> = targets
+                    .iter()
+                    .map(|&i| sheet::XmpItem {
+                        index: i,
+                        path: self.files[i].path.clone(),
+                        rejected: self.files[i].rejected,
+                        prev_rating: self.files[i].marks.rating,
+                    })
+                    .collect();
+                if items.len() == 1 {
+                    let i = targets[0];
+                    match sheet::write_photo_xmp(&items[0], &op, self.settings.label_set) {
+                        Ok(entry) => {
+                            let seq = self.lib.next_xmp_seq();
+                            self.photo_write_seq.insert(entry.path, seq);
+                            let p = &mut self.files[i];
+                            p.marks = entry.marks;
+                            p.rejected = entry.rejected;
+                            if let Some(size) = entry.size {
+                                p.size = size;
                             }
-                            _ => unreachable!(),
-                        }
-                        let mut out = marks.clone();
-                        if self.settings.label_set == LabelSet::Bridge {
-                            if let Some(n) = color(&marks.label) {
-                                out.label = BRIDGE[n].into()
+                            if let Some(modified) = entry.modified {
+                                p.modified = Some(modified);
                             }
                         }
-                        xmp::write(&p.path, &out, &Host)?;
-                        if matches!(action, Reject) || marks.rating == -1 || p.marks.rating == -1 {
-                            p.rejected = marks.rating == -1
+                        Err(e) => {
+                            self.status =
+                                format!("{} • {} • {e}", lang.failed(), self.files[i].name());
                         }
-                        p.marks = marks;
-                        Ok::<(), String>(())
-                    })();
-                    if let Err(e) = result {
-                        self.status = format!("{} • {} • {e}", lang.failed(), p.name());
-                        break;
                     }
+                } else {
+                    self.start_batch_xmp(items, op);
+                    return;
                 }
             }
             Open => {
@@ -347,7 +401,11 @@ fn shortcuts() {
         (KeyCode::Z, command, Undo),
         (KeyCode::Num0, command, Rate(0)),
         (KeyCode::A, command, SelectAll),
+        (KeyCode::Space, plain, QuickLook),
     ] {
         assert_eq!(binding(k, m, 3), Some(a))
     }
+    assert_eq!(binding(KeyCode::Space, command, 3), None);
+    assert_eq!(binding(KeyCode::Space, opt, 3), None);
+    assert_eq!(binding(KeyCode::Space, Modifiers::SHIFT, 3), None);
 }

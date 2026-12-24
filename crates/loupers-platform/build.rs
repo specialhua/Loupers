@@ -5,7 +5,13 @@ fn main() {
             .file("src/mac.m")
             .flag("-fobjc-arc")
             .compile("loupers_host");
-        for f in ["AppKit", "ImageIO", "CoreGraphics", "Foundation"] {
+        for f in [
+            "AppKit",
+            "DiskArbitration",
+            "ImageIO",
+            "CoreGraphics",
+            "Foundation",
+        ] {
             println!("cargo:rustc-link-lib=framework={f}")
         }
     }

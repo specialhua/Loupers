@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <DiskArbitration/DiskArbitration.h>
 #import <ImageIO/ImageIO.h>
 static NSURL *url(const char *s) {return [NSURL fileURLWithFileSystemRepresentation:s isDirectory:NO relativeToURL:nil];}
 static CGImageSourceRef source(const char *p){
@@ -89,5 +90,81 @@ int loupers_language(void) {
  NSString *s = [NSLocale preferredLanguages].firstObject.lowercaseString;
  if (!s.length) return -1;
  return [s hasPrefix:@"zh"] && ![s containsString:@"hant"] && ![s containsString:@"-tw"] && ![s containsString:@"-hk"] && ![s containsString:@"-mo"];
+ }
+}
+
+static int is_sd_disk(DADiskRef disk) {
+ if (!disk) return -1;
+ int sd = -1;
+ CFDictionaryRef desc = DADiskCopyDescription(disk);
+ if (desc) {
+  CFTypeRef proto = CFDictionaryGetValue(desc, kDADiskDescriptionDeviceProtocolKey);
+  if (proto && CFGetTypeID(proto) == CFStringGetTypeID()) {
+   NSString *s = (__bridge NSString *)proto;
+   sd = ([s caseInsensitiveCompare:@"Secure Digital"] == NSOrderedSame) ? 1 : 0;
+  }
+  CFRelease(desc);
+ }
+ return sd;
+}
+
+int im_volume(const char *p, int *local, int *internal, int *removable, int *secure_digital, char **name_out) {
+ @autoreleasepool {
+  *local = -1;
+  *internal = -1;
+  *removable = -1;
+  *secure_digital = 0;
+  *name_out = NULL;
+  if (!p || !*p) return 0;
+  NSURL *u = [NSURL fileURLWithFileSystemRepresentation:p isDirectory:YES relativeToURL:nil];
+  if (!u) return 0;
+  BOOL is_dir = NO;
+  if (![[NSFileManager defaultManager] fileExistsAtPath:u.path isDirectory:&is_dir] || !is_dir) {
+   return 0;
+  }
+  NSArray *keys = @[
+   NSURLVolumeURLKey,
+   NSURLVolumeNameKey,
+   NSURLVolumeLocalizedNameKey,
+   NSURLVolumeIsLocalKey,
+   NSURLVolumeIsInternalKey,
+   NSURLVolumeIsRemovableKey
+  ];
+  NSDictionary *vals = [u resourceValuesForKeys:keys error:nil];
+  if (!vals) return 1;
+  NSNumber *v_local = vals[NSURLVolumeIsLocalKey];
+  NSNumber *v_internal = vals[NSURLVolumeIsInternalKey];
+  NSNumber *v_removable = vals[NSURLVolumeIsRemovableKey];
+  if ([v_local isKindOfClass:[NSNumber class]]) *local = v_local.boolValue ? 1 : 0;
+  if ([v_internal isKindOfClass:[NSNumber class]]) *internal = v_internal.boolValue ? 1 : 0;
+  if ([v_removable isKindOfClass:[NSNumber class]]) *removable = v_removable.boolValue ? 1 : 0;
+  NSString *v_name = vals[NSURLVolumeNameKey];
+  if (![v_name isKindOfClass:[NSString class]] || !v_name.length) {
+   v_name = vals[NSURLVolumeLocalizedNameKey];
+  }
+  if ([v_name isKindOfClass:[NSString class]] && v_name.length) {
+   *name_out = strdup(v_name.UTF8String ?: "");
+  }
+  NSURL *vol_url = vals[NSURLVolumeURLKey];
+  if ([vol_url isKindOfClass:[NSURL class]]) {
+   DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+   if (session) {
+    DADiskRef disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, (__bridge CFURLRef)vol_url);
+    if (disk) {
+     int sd = is_sd_disk(disk);
+     if (sd < 0) {
+      DADiskRef whole = DADiskCopyWholeDisk(disk);
+      if (whole) {
+       sd = is_sd_disk(whole);
+       CFRelease(whole);
+      }
+     }
+     if (sd == 1) *secure_digital = 1;
+     CFRelease(disk);
+    }
+    CFRelease(session);
+   }
+  }
+  return 1;
  }
 }
