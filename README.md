@@ -6,6 +6,41 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 
 > **[Download v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/主界面-暗色.webp" alt="Main 3-pane Preview workspace (Dark theme)" width="100%" />
+  <br />
+  <sub>Main 3-pane Preview workspace — Dark theme</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/主界面-浅色.webp" alt="Main 3-pane Preview workspace (Light theme)" width="100%" />
+  <br />
+  <sub>Main 3-pane Preview workspace — Light theme</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/相似度为组进行选片.webp" alt="Fullscreen similarity burst review and side-by-side comparison" width="100%" />
+  <br />
+  <sub>Fullscreen similarity burst review &amp; side-by-side comparison</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/大图预览.webp" alt="Grid Space quick-look overlay" width="100%" />
+      <br />
+      <sub>Grid <code>Space</code> quick-look overlay</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/拒绝筛选界面.webp" alt="Rating, color label and rejected filter" width="100%" />
+      <br />
+      <sub>Rating, color label &amp; rejected filter</sub>
+    </td>
+  </tr>
+</table>
+
 ## Features
 
 - **Folder sources** — distinguish identically named folders by volume on macOS. Select an offline source and click `−` to remove it from the sidebar without deleting any files.

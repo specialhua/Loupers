@@ -6,6 +6,41 @@
 
 > **[下载 v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)**：macOS Apple Silicon（`arm64`）为已实测主平台（Intel Mac 尚待验证）。Windows x64 GNU 与 Linux ARM64 GNU 发布产物由 CI 通过 `cargo-zigbuild` 交叉编译生成，尚未在目标系统完成实机运行验证。
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/screenshots/主界面-暗色.webp" alt="三栏主预览界面（深色主题）" width="100%" />
+  <br />
+  <sub>三栏主预览界面（深色主题）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/主界面-浅色.webp" alt="三栏主预览界面（浅色主题）" width="100%" />
+  <br />
+  <sub>三栏主预览界面（浅色主题）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/相似度为组进行选片.webp" alt="全屏连拍相似组筛选与并排对比" width="100%" />
+  <br />
+  <sub>全屏连拍相似组筛选与并排对比</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/大图预览.webp" alt="大网格 Space 快览大图浮层" width="100%" />
+      <br />
+      <sub>大网格 <code>Space</code> 快览大图浮层</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/拒绝筛选界面.webp" alt="星级、色标与已拒绝筛选界面" width="100%" />
+      <br />
+      <sub>星级、色标与已拒绝筛选界面</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心功能
 
 - **文件夹来源** — macOS 侧栏显示来源类型和卷名，便于区分同名目录。选中离线来源点 `−` 即可从列表移除，磁盘文件不受影响。
