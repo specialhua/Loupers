@@ -12,7 +12,9 @@ int main(int argc,char **argv) {
                     imageByCroppingToRect:CGRectMake(0,0,320,240)];
                 base=[base imageBySettingProperties:@{(__bridge NSString *)kCGImagePropertyOrientation:@6}];
                 CIImage *hdr=[base imageByApplyingFilter:@"CIExposureAdjust" withInputParameters:@{@"inputEV":@2}];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
                 if (@available(macOS 26.0,*)) hdr=[hdr imageBySettingContentHeadroom:4.0];
+#endif
                 NSError *error=nil;
                 BOOL ok=[[CIContext context] writeHEIFRepresentationOfImage:base toURL:file
                     format:kCIFormatRGBA8 colorSpace:space options:@{kCIImageRepresentationHDRImage:hdr} error:&error];
