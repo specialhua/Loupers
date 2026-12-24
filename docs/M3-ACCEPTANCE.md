@@ -1,5 +1,8 @@
 # Loupers v0.2 独立验收记录
 
+> **历史记录 · 发布前验收**
+> 下文的版本号、放行结论和工作流状态均对应当时的开发版。随后项目通过 [GitHub Actions](https://github.com/specialhua/Loupers/actions/runs/51597711471) 发布了 [v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)，并在[发布说明](releases/v0.2.0.md)中披露了内存超标问题。两种模式在本次验收中均未通过 400 MB 门槛。现行检查见 [AGENTS.md](../AGENTS.md)，分场景优化目标见[路线图](ROADMAP.md#proposed-performance-and-safety-checks)。
+
 2026-12-24，macOS arm64，基线为 1f4377a，验收对象为工作区开发版。**不放行正式发布。** 五张 4080 万像素、无内嵌 JPEG 的合成 DNG 在两种模式下均超过 400 MB 峰值 RSS 门槛。版本号仍为 0.1.0。
 
 ## 功能和数据安全

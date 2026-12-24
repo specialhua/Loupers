@@ -28,7 +28,10 @@ Do **not** propose or implement:
 - **Footprint & performance targets**:
   - Single lightweight release binary (`< 15 MB`, currently ~7.8 MB on macOS arm64, system libraries only).
   - Real SD-card scrolling peak RSS `<= 250 MB`, slow frames (`> 33.3 ms`) `<= 1%`, idle CPU `<= 2%`.
-  - Consecutive RAW zoom peak RSS `<= 400 MB`, serialized `FullRes` decode (`full_peak == 1`).
+  - **Default RAW zoom** requires peak RSS `<= 400 MB` (400,000,000 bytes), including embedded JPEG, companion JPEG and 40.8 MP half-size LibRaw fallback.
+  - **Explicit full-sensor decoding** has separate [proposed memory targets](docs/ROADMAP.md#proposed-performance-and-safety-checks). For 40.8 MP, aim for `<= 900 MB` initially and `<= 700 MB` later. These targets are pending validation.
+  - **Both zoom modes** must complete all five benchmark images with zero errors, `full_peak == 1` and `preview_peak <= 2`. Require five full-sensor decodes for `--full-demosaic`. Report decode paths, dimensions and peak RSS separately by mode.
+  - [`bench_zoom.sh`](scripts/bench_zoom.sh) still exits nonzero above 400 MB in either mode. Report its actual result alongside the mode-specific target. Passing the functional checks alone does not establish a benchmark pass.
 
 ## Standard Verification Commands
 ```sh
@@ -38,4 +41,4 @@ cargo build --release --locked
 ./scripts/bundle_macos.sh   # macOS .app + .zip packaging
 ```
 
-Milestone specs and benchmark records are stored in `docs/M*-SPEC.md` and `docs/M*-BENCHMARK.md`.
+Use this guide for current development rules and [the roadmap](docs/ROADMAP.md) for priorities and proposed targets. Files under `docs/M*` record milestone-specific requirements, acceptance decisions and measurements. Preserve their original results when adding later context.

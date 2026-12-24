@@ -38,16 +38,17 @@ On macOS, the sidebar shows volume names and source types. Offline folders can b
 
 ## Planned Milestones
 
-The six phases below set the order of work. Release numbers remain open. The published v0.2.0 results and current benchmark checks remain unchanged.
+The seven phases below set the order of work. Release numbers remain open. The published v0.2.0 results and current benchmark checks remain unchanged.
 
 | Phase | Outcome | Acceptance check |
 |---|---|---|
 | 1 | Safe writes and predictable large-RAW previews | Switching preview sources leaves the photo and its metadata targets unchanged |
-| 2 | Responsive browsing and lower memory use | Repeatable SD-card scrolling and zoom results within the default budgets |
-| 3 | Verifiable backups and simpler maintenance | Detect corrupted copies and test failure handling independently of the UI |
-| 4 | Higher-resolution inspection on demand | Measure savings at the same visible detail and verify recovery after zoom |
-| 5 | Cross-platform runtime parity | Verify native workflows on target hardware |
-| 6 | Native macOS media support | Verify mixed-media culling and HDR display on supported Macs |
+| 2 | Responsive browsing and similarity scans in large folders | Benchmark 10,000 photos while browsing and verify stable groups within memory budgets |
+| 3 | **Burst and similar-photo culling** | Find a group among 1,000, compare its frames, keep a shot and resume at the same grid position |
+| 4 | Verifiable backups and simpler maintenance | Detect corrupted copies and test failure handling independently of the UI |
+| 5 | Higher-resolution inspection on demand | Measure savings at the same visible detail and verify recovery after zoom |
+| 6 | Cross-platform runtime parity | Verify native workflows on target hardware |
+| 7 | Native macOS media support | Verify mixed-media culling and HDR display on supported Macs |
 
 ### Phase 1 — Protect files and make full RAW decoding explicit
 
@@ -64,30 +65,53 @@ The six phases below set the order of work. Release numbers remain open. The pub
 
 The JPEG is a display source only. Keep the RAW selected, preserve zoom focus and use the existing RAW sidecar and companion rules for ratings, labels, rename and Trash. Test missing, corrupt, low-resolution and differently oriented previews. Keep `--full-demosaic` as an explicit, noninteractive benchmark path with no silent downgrade.
 
-### Phase 2 — Reduce everyday memory use and UI stalls
+### Phase 2 — Keep large folders responsive
+
+- [ ] **Speed up similarity scans.** Benchmark bounded feature extraction with two to four workers, giving foreground browsing priority. Pass lightweight photo references to workers, keep compact hashes in memory and bound the cache of 64 × 64 grayscale samples. Preserve deterministic grouping across worker counts, progress and cancellation.
+- [ ] **Reuse scan work.** Reuse thumbnails and unchanged features across scans. Invalidate stale entries on file changes or removal. Reuse the similarity graph for threshold changes without decoding photos again. Compare full and incremental scans on 10,000 photos for elapsed time, peak RSS, slow frames, cancellation latency and group membership at each threshold.
+- [ ] **Prepare the disk cache for large folders.** Before enabling it in the UI, replace the directory scan and sort on each write with startup accounting, incremental size updates and batched eviction. Reconcile external changes in the background. Verify that repeated writes stay within budget without a full scan per entry.
 
 - [ ] **Map fonts read-only.** Start with PingFang, then measure SFNS separately. Handle mapping lifetime and unavailable fonts. Verify Chinese and English UI, mixed-language filenames and glyph alignment. A temporary Chinese UI prototype reduced default zoom peak RSS from 472.1 MB to 393.2–398.6 MB over three mapped runs on five synthetic 40.8 MP DNGs. Reproduce on a production build and real files before marking complete.
 - [ ] **Move filesystem work off the UI thread.** Run scans, reloads, batch Trash, undo and editor discovery in the background. Bound indexing, volume probes, metadata reads and message queues. Coalesce watcher events and discard obsolete results. Test rapid folder switches, slow I/O, partial failures and companion undo.
 - [ ] **Avoid repeated decoding.** Reuse suitable previews for thumbnails and suppress redundant RAW fallback work. Adapt prefetch and cache retention to image size and memory pressure. Release obsolete resources on folder changes and zoom exit. Measure idle recovery and scrolling before reducing the 16 MiB thumbnail or 256 MiB multi-photo texture budgets.
 
-### Phase 3 — Verify copies and simplify failure handling
+### Phase 3 — Make burst and similar-photo culling a core workflow
+
+Let photographers find a moment visually among hundreds of groups, compare its frames and return to the same place. Keep manual side-by-side Compare and ordinary Grid navigation unchanged.
+
+#### 3.1 — Group overview and comparison
+
+- [ ] **Open scan results in a virtualized grid.** Show one representative per group with a stacked-photo count, group number, capture time and review status. Load only visible thumbnails and a small prefetch margin. Preserve fixed controls and reuse the existing thumbnail budget.
+- [ ] **Choose a stable representative.** Prefer the user's explicit keep, then the highest-rated non-rejected frame, then the grouping algorithm's seed. Fall back to a readable non-rejected frame. Keep fully rejected groups visible with a clear indicator. Refresh the representative after edits without changing group order or writing metadata just to choose a cover.
+- [ ] **Move directly between overview and Review.** Use arrows to navigate, `Space` to preview, and `Enter` or double-click to compare. Let users click the group number to jump directly. Within burst results, `G` toggles overview and comparison, `[` / `]` step between groups and `Esc` backs out one level. Keep group navigation distinct from paging through four frames at a time.
+- [ ] **Preserve context.** Restore grid scroll and focus on return. When similarity changes, follow the focused photo into its new group or select the nearest remaining group if it becomes a singleton.
+
+#### 3.2 — Scrubbing and review progress
+
+- [ ] **Preview a burst by moving horizontally over its cover.** Show frame position and restore the cover on pointer exit. Request nearby thumbnails only, cancel stale work and avoid FullRes decoding or continuous idle redraws. Hovering must leave selection, ratings and the representative unchanged.
+- [ ] **Track progress.** Filter by unreviewed, reviewed, starred or fully rejected groups. Use existing marks and session state without a catalog database. Keep a direct frame jump for long bursts.
+- [ ] **Offer optional advance after keep.** In group Review, `K` keeps the focused shot and rejects the remaining group members across all pages. Advance only after success. Stay on the group and report partial failures.
+
+**Acceptance scenario.** With 1,000 groups, jump to a distant group, scrub a burst longer than four frames, compare, keep a frame on a later page and return. Verify the updated cover, group status, restored position and bounded thumbnail use. Repeat with keyboard navigation and change the threshold without rescanning.
+
+### Phase 4 — Verify copies and simplify failure handling
 
 - [ ] **Offer optional copy verification.** Compute CRC32 on the source stream, then reread each staged destination before committing the bundle. Test cancellation and same-length corruption in either copy. Explain the extra reads and that verification checks agreement with the bytes read from the card.
 - [ ] **Separate UI responsibilities.** Group browsing, decode and task state within `App`. Use typed errors for cancellation, unsupported operations and I/O failures.
 - [ ] **Isolate domain rules.** Separate catalog, XMP and archive planning decisions from filesystem execution. Keep the four-crate dependency graph and test pure decisions without filesystem fixtures.
 
-### Phase 4 — Lower the cost of high-resolution inspection
+### Phase 5 — Lower the cost of high-resolution inspection
 
 - [ ] **Measure each stage.** Record unpack, demosaic, output conversion and texture upload separately. Investigate shorter LibRaw buffer lifetimes through supported APIs and independently releasable upload tiles. Preserve Compare focus and avoid repeated eviction and decoding.
 - [ ] **Prototype visible-region decoding.** Start with high-resolution JPEG, then evaluate RAW formats individually. Account for full sensor unpacking, demosaic borders and orientation. Compare detail, seams, pan latency and peak memory against full-frame output. Preserve the full-frame benchmark as a separate workload.
 - [ ] **Measure memory recovery.** On macOS, evaluate pressure notifications and allocator pressure relief after large releases. Adopt only if current memory falls without regressions in subsequent zoom and scrolling.
 
-### Phase 5 — Cross-platform runtime parity
+### Phase 6 — Cross-platform runtime parity
 
 - [ ] Verify Windows x64 and Linux on real hardware with `wgpu` and `glow`. Complete native folder selection, reversible Trash and editor discovery.
 - [ ] Verify Intel Mac behavior on hardware and evaluate x64 or universal releases.
 
-### Phase 6 — Native macOS media enhancements
+### Phase 7 — Native macOS media enhancements
 
 - [ ] Add lightweight in-app video preview with AVFoundation for mixed photo/video cards.
 - [ ] Verify Metal HDR / EDR display of gain-map photos on supported displays while preserving lossless metadata writes.
