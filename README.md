@@ -4,10 +4,11 @@
 
 A lightweight, fast RAW photo culling and organization desktop app written in Rust (`egui` + `wgpu`) — built for direct folder and SD-card workflows with no import step or managed library.
 
-> **Status (`v0.1.0`, `v0.2` in progress on `main`)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
+> **[Download v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
 
 ## Features
 
+- **Folder sources** — distinguish identically named folders by volume on macOS. Select an offline source and click `−` to remove it from the sidebar without deleting any files.
 - **Multi-root folder browsing** — open local disks, external drives, or SD cards directly with no catalog database or import step
 - **Real-time monitoring & instant search** — live directory/sidecar updates (`FSEvents` on macOS) and cross-root filename/folder search
 - **Supported formats** — major camera RAWs via LibRaw (`RAF`, `NEF`, `ARW`, `CR2`, `CR3`, `DNG`, etc.) plus `JPEG`, `PNG`, `HEIC`/`HEIF`/`HIF`, `TIFF`, and `PSD` (videos open in your external player; exact decoding/metadata support varies by format and OS)
@@ -125,7 +126,7 @@ To customize camera or lens display names locally, place an `exif_rules.json` fi
 ## Roadmap
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full product positioning, planned milestones, and explicit non-goals. Highlights:
-- **v0.2 *(in progress)***: Grid `Space` quick-zoom overlay, off-UI-thread batch XMP/rename, and GitHub Actions CI/release workflows are in place; 40 MP+ no-embedded-JPEG memory optimization remains open ([`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md))
+- **v0.2.0**: Grid `Space` quick-zoom overlay, off-UI-thread batch XMP/rename, and GitHub Actions CI/release workflows are in place; 40 MP+ no-embedded-JPEG memory optimization remains open ([`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md))
 - **v0.3**: Windows / Linux runtime verification & native OS integration, Intel Mac verification
 - **v0.4**: Native macOS `AVFoundation` video playback & Metal HDR / EDR display verification
 

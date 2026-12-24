@@ -4,10 +4,11 @@
 
 轻量、快速的桌面 RAW 选片与整理工具，使用 Rust（`egui` + `wgpu`）编写——面向本地目录与外接存储卡的直接选片工作流，无需导入图库或维护数据库。
 
-> **当前状态（`v0.1.0`，`v0.2` 正在 `main` 推进）**：macOS Apple Silicon（`arm64`）为已实测主平台（Intel Mac 尚待验证）。Windows x64 GNU 与 Linux ARM64 GNU 发布产物由 CI 通过 `cargo-zigbuild` 交叉编译生成，尚未在目标系统完成实机运行验证。
+> **[下载 v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)**：macOS Apple Silicon（`arm64`）为已实测主平台（Intel Mac 尚待验证）。Windows x64 GNU 与 Linux ARM64 GNU 发布产物由 CI 通过 `cargo-zigbuild` 交叉编译生成，尚未在目标系统完成实机运行验证。
 
 ## 核心功能
 
+- **文件夹来源** — macOS 侧栏显示来源类型和卷名，便于区分同名目录。选中离线来源点 `−` 即可从列表移除，磁盘文件不受影响。
 - **多根目录直连浏览** —— 直接浏览本地磁盘、外接硬盘与 SD 卡目录，无需导入或建立图库
 - **实时文件监听与跨目录搜索** —— 目录与侧车变动即时同步（macOS 基于 `FSEvents`），侧栏支持跨根目录快速检索
 - **常见格式支持** —— 通过内置 LibRaw 支持主流相机 RAW（`RAF`、`NEF`、`ARW`、`CR2`、`CR3`、`DNG` 等），并支持 `JPEG`、`PNG`、`HEIC`/`HEIF`/`HIF`、`TIFF`、`PSD`（视频交由外部应用打开；具体解码与写回能力取决于格式与系统）
@@ -125,7 +126,7 @@ cargo test --workspace --locked
 ## 后续路线
 
 完整的产品定位、版本规划与明确非目标请见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。核心方向：
-- **v0.2 *（进行中）***：大网格 `Space` 快览浮层、大批量 XMP/重命名后台化与 GitHub Actions CI/发布配置已落地；40 MP+ 无内嵌图 RAW 内存优化仍待继续达标（[`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md)）
+- **v0.2.0**：大网格 `Space` 快览浮层、大批量 XMP/重命名后台化与 GitHub Actions CI/发布配置已落地；40 MP+ 无内嵌图 RAW 内存优化仍待继续达标（[`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md)）
 - **v0.3**：Windows / Linux 真机验证与原生系统能力补齐、Intel Mac 实测验证
 - **v0.4**：macOS 原生 `AVFoundation` 视频内嵌播放、Metal HDR / EDR 显示验证
 
