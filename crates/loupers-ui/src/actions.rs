@@ -133,6 +133,9 @@ impl App {
             Keep | Prev | Next | EscapeReview => return,
             _ => {}
         }
+        if action == Zoom && self.mode() == ViewMode::Grid {
+            return;
+        }
         let hover = self.review.hover.filter(|i| self.tiles().contains(i));
         let tile = hover.or_else(|| self.review.open.then_some(self.selection.focus).flatten());
         if action == Zoom && !self.tiles().is_empty() {
@@ -177,13 +180,19 @@ impl App {
                     .map(|p| p.saturating_add_signed(delta).min(self.order.len() - 1))
                     .unwrap_or(0);
                 self.select(self.order[pos], Modifiers::NONE);
-                self.scroll_to = true
+                self.scroll_to = Some(ScrollTo::Reveal)
             }
             SelectAll => self.selection.all(&self.order),
             Sidebar => self.sidebar = !self.sidebar,
             Grid => {
                 self.settings.compact = !self.settings.compact;
-                self.scroll_to = true;
+                self.review.hover = None;
+                if self.mode() == ViewMode::Grid {
+                    self.textures.release_full(&[]);
+                    self.debounce.retain(&[]);
+                }
+                self.ctx.request_repaint();
+                self.scroll_to = Some(ScrollTo::Center);
                 self.save()
             }
             Zoom => {
@@ -285,6 +294,9 @@ impl App {
                     }
                 }
             }
+        }
+        if matches!(action, FilterRejected | FilterRating(_) | FilterColor(_)) {
+            self.scroll_to = Some(ScrollTo::Center);
         }
         self.reorder();
         self.ctx.request_repaint()

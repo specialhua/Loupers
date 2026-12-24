@@ -228,6 +228,7 @@ fn finished_before_switch_never_uploads_after_switch() {
 }
 
 pub mod catalog;
+pub mod exif_rules;
 pub trait Thumbnail: Send + Sync {
     fn scaled(&self, p: &Path, n: u32) -> Result<DecodedImage, String>;
 }

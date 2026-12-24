@@ -10,6 +10,7 @@ struct Upload {
 pub struct Textures {
     upload: Option<Upload>,
     items: LruCache<Key, TextureHandle>,
+    thumb_budget: usize,
     pub bytes: usize,
     pub peak: usize,
     previews: LruCache<Key, TextureHandle>,
@@ -21,6 +22,7 @@ impl Default for Textures {
         Self {
             upload: None,
             items: LruCache::unbounded(),
+            thumb_budget: CAP,
             bytes: 0,
             peak: 0,
             previews: LruCache::unbounded(),
@@ -30,6 +32,26 @@ impl Default for Textures {
     }
 }
 impl Textures {
+    // An ultrawide grid can show more than 64 square Thumb256s at once.
+    // Budget the GPU copies only. Keep original pixels in the RAM cache.
+    pub fn reserve_grid(&mut self, slots: usize) {
+        let budget = if slots <= 64 {
+            CAP
+        } else {
+            (CAP / slots).max(4)
+        };
+        if budget < self.thumb_budget {
+            let oversized: Vec<_> = self
+                .items
+                .iter()
+                .filter_map(|(&key, t)| (t.byte_size() > budget).then_some(key))
+                .collect();
+            for key in oversized {
+                self.bytes -= self.items.pop(&key).unwrap().byte_size();
+            }
+        }
+        self.thumb_budget = budget;
+    }
     pub fn has(&self, k: Key) -> bool {
         match k.1 {
             THUMB => self.items.contains(&k),
@@ -116,6 +138,26 @@ impl Textures {
         if self.has(k) {
             return;
         }
+        let scaled;
+        let (size, b) = if k.1 == THUMB && b.len() > self.thumb_budget {
+            let [w, h] = size;
+            let ratio = (self.thumb_budget as f64 / b.len() as f64).sqrt();
+            let width = ((w as f64 * ratio) as usize).clamp(1, self.thumb_budget / 4);
+            let height = ((h as f64 * ratio) as usize).clamp(1, self.thumb_budget / 4 / width);
+            let mut pixels = Vec::with_capacity(width * height * 4);
+            for y in 0..height {
+                let row = (2 * y + 1) * h / (2 * height);
+                for x in 0..width {
+                    let col = (2 * x + 1) * w / (2 * width);
+                    let start = 4 * (row * w + col);
+                    pixels.extend_from_slice(&b[start..start + 4]);
+                }
+            }
+            scaled = pixels;
+            ([width, height], scaled.as_slice())
+        } else {
+            (size, b)
+        };
         let upload = |sz, data: &[u8]| {
             ctx.load_texture(
                 "photo",
@@ -160,4 +202,18 @@ fn texture_budget() {
     assert_eq!(t.bytes, CAP);
     t.clear();
     assert_eq!(t.bytes, 0)
+}
+
+#[test]
+fn wide_grid_keeps_visible_textures_resident() {
+    let ctx = Context::default();
+    let mut t = Textures::default();
+    let b = vec![128; 256 * 256 * 4];
+    t.put(&ctx, (0, THUMB), [256, 256], &b);
+    t.reserve_grid(180);
+    for i in 0..180 {
+        t.put(&ctx, (i, THUMB), [256, 256], &b);
+    }
+    assert!(t.peak <= CAP);
+    assert!((0..180).all(|i| t.has((i, THUMB))));
 }

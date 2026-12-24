@@ -2,6 +2,7 @@ use super::*;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: ThemeSetting,
     pub copy: archive::Options,
     pub language: LangSetting,
     pub label_set: LabelSet,
@@ -16,6 +17,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme: ThemeSetting::Auto,
             copy: Default::default(),
             language: Default::default(),
             label_set: Default::default(),
@@ -68,7 +70,17 @@ pub enum Message {
     Index(u64, Vec<(String, PathBuf)>),
     Details(u64, usize, Info, Marks),
 }
+fn exif_rules() -> Arc<exif_rules::Rules> {
+    let defaults = exif_rules::Rules::builtin();
+    let local = config().and_then(|p| fs::read_to_string(p.with_file_name("exif_rules.json")).ok());
+    Arc::new(
+        local
+            .and_then(|s| defaults.with_overrides(&s).ok())
+            .unwrap_or_else(|| defaults.clone()),
+    )
+}
 pub struct Library {
+    rules: Arc<exif_rules::Rules>,
     pub enabled: bool,
     pub meta_busy: Arc<AtomicU64>,
     pub index_busy: Arc<AtomicU64>,
@@ -97,6 +109,7 @@ impl Library {
             }
         }
         let l = Self {
+            rules: exif_rules(),
             watcher,
             enabled: !auto,
             meta_busy: Arc::default(),
@@ -154,6 +167,7 @@ impl Library {
         });
     }
     pub fn metadata(&self, ctx: &Context, photos: &[Photo], only: Option<&HashSet<usize>>) {
+        let rules = self.rules.clone();
         let gen = self.meta_gen.clone();
         let n = if only.is_none() {
             gen.fetch_add(1, Ordering::Relaxed) + 1
@@ -180,10 +194,10 @@ impl Library {
                     return;
                 }
                 let marks = xmp::read(&p, &Host).unwrap_or_default();
-                let mut info = loupers_media::inspect(&p);
+                let mut info = loupers_media::inspect_with_rules(&p, &rules);
                 if info.camera.trim().is_empty() {
                     if let Some(path) = jpg {
-                        info = loupers_media::inspect(&path)
+                        info = loupers_media::inspect_with_rules(&path, &rules)
                     }
                 }
                 if tx.send(Message::Details(n, i, info, marks)).is_err() {

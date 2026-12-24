@@ -75,7 +75,7 @@ impl Review {
 }
 impl App {
     pub fn tiles(&self) -> Vec<usize> {
-        if self.review.open {
+        if self.mode() == ViewMode::Review {
             return self
                 .review
                 .group()
@@ -85,7 +85,7 @@ impl App {
                 .copied()
                 .collect();
         }
-        if !(2..=4).contains(&self.selection.ids.len()) {
+        if self.mode() != ViewMode::PreviewCompare {
             return vec![];
         }
         let mut ids: Vec<_> = self.selection.ids.iter().copied().collect();
@@ -118,7 +118,7 @@ impl App {
             self.ctx
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.reorder();
-            self.scroll_to = true;
+            self.scroll_to = Some(ScrollTo::Center);
         } else {
             let ids: Vec<_> = self
                 .order
@@ -160,21 +160,40 @@ impl App {
         self.ctx
             .send_viewport_cmd(ViewportCommand::Fullscreen(true));
     }
-    pub fn burst_tools(&mut self, ui: &mut Ui) {
-        let l = self.lang();
+    pub fn poll_scan(&mut self) {
+        let Some(scan) = &self.review.scan else {
+            return;
+        };
+        match scan.rx.try_recv() {
+            Ok(g) => {
+                self.review.scan = None;
+                self.review.graph = Some(g);
+                self.ctx.memory_mut(|m| m.close_popup());
+                self.regroup(75);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.review.scan = None;
+                self.status = self.lang().failed().into();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    pub fn scan_status(&mut self, ui: &mut Ui) {
         if let Some(scan) = &self.review.scan {
             ui.label(format!(
                 "{}/{}",
                 scan.done.load(Ordering::Relaxed),
                 self.files.len()
             ));
-            if ui.button(l.cancel()).clicked() {
-                self.review.scan = None
-            } else if let Ok(g) = scan.rx.try_recv() {
+            if ui.button(self.lang().cancel()).clicked() {
                 self.review.scan = None;
-                self.review.graph = Some(g);
-                self.regroup(75)
             }
+        }
+    }
+    pub fn burst_tools(&mut self, ui: &mut Ui) {
+        let l = self.lang();
+        if self.review.scan.is_some() {
+            self.scan_status(ui);
             return;
         }
         if ui
@@ -205,14 +224,17 @@ impl App {
                     ctx.request_repaint()
                 }
             });
+            ui.memory_mut(|m| m.close_popup());
         }
         if self.review.graph.is_some() {
-            ui.menu_button(l.groups(), |ui| self.thresholds(ui));
+            ui.label(l.groups());
+            ui.horizontal(|ui| self.thresholds(ui));
         }
         if ui
             .add_enabled(!self.selection.ids.is_empty(), Button::new(l.review()))
             .clicked()
         {
+            ui.memory_mut(|m| m.close_popup());
             self.toggle_review()
         }
     }
@@ -222,6 +244,7 @@ impl App {
                 .selectable_label(p == self.review.pct, format!("{p}%"))
                 .clicked()
             {
+                ui.memory_mut(|m| m.close_popup());
                 self.regroup(p);
                 break;
             }
@@ -231,7 +254,7 @@ impl App {
         let l = self.lang();
         TopBottomPanel::top("review").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(l.close()).clicked() {
+                if icon(ui, Icon::Close, false, l.close()).clicked() {
                     self.toggle_review();
                     return;
                 }
@@ -249,10 +272,10 @@ impl App {
                     if !self.review.open {
                         return;
                     }
-                    if ui.button("[  ◀").clicked() {
+                    if icon(ui, Icon::Prev, false, l.previous()).clicked() {
                         self.group_step(-1)
                     }
-                    if ui.button("▶  ]").clicked() {
+                    if icon(ui, Icon::Next, false, l.next()).clicked() {
                         self.group_step(1)
                     }
                     if let Some(g) = &self.review.graph {
@@ -261,51 +284,62 @@ impl App {
                         }
                     }
                 }
-                let p = self.review.page;
-                let n = self.review.group().len().div_ceil(4);
-                if n > 1 {
-                    if ui.button("‹").clicked() {
-                        self.set_page((p + n - 1) % n)
-                    }
-                    ui.label(format!("{}/{}", p + 1, n));
-                    if ui.button("›").clicked() {
-                        self.set_page((p + 1) % n)
-                    }
-                }
-                if ui.button(l.keep()).clicked() {
-                    self.act(Action::Keep)
-                }
             });
             if !self.status.is_empty() {
-                ui.colored_label(Color32::LIGHT_YELLOW, &self.status);
+                ui.colored_label(Palette::get(ctx).status_warn, &self.status);
             }
         });
         if self.review.open {
+            TopBottomPanel::bottom("review-controls").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    self.sync_control(ui);
+                    if icon(ui, Icon::Zoom, false, l.zoom()).clicked() {
+                        self.act(Action::Zoom)
+                    }
+                    let p = self.review.page;
+                    let n = self.review.group().len().div_ceil(4);
+                    if n > 1 {
+                        if icon(ui, Icon::Prev, false, l.previous()).clicked() {
+                            self.set_page((p + n - 1) % n)
+                        }
+                        ui.label(format!("{}/{}", p + 1, n));
+                        if icon(ui, Icon::Next, false, l.next()).clicked() {
+                            self.set_page((p + 1) % n)
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(l.keep()).clicked() {
+                            self.act(Action::Keep)
+                        }
+                    });
+                })
+            });
             CentralPanel::default().show(ctx, |ui| self.compare(ui));
             self.plan(ctx, vec![], vec![])
         }
     }
+    pub fn scanning(&self) -> bool {
+        self.review.scan.is_some()
+    }
+    fn sync_control(&mut self, ui: &mut Ui) {
+        if icon(ui, Icon::Sync, !self.review.independent, self.lang().sync()).clicked() {
+            let c = self.review.camera(self.selection.focus.unwrap_or(0));
+            self.review.independent ^= true;
+            for i in self.tiles() {
+                self.review.set(i, c)
+            }
+        }
+    }
     pub fn compare(&mut self, ui: &mut Ui) {
-        let l = self.lang();
         let ids = self.tiles();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(!self.review.independent, l.sync())
-                .clicked()
-            {
-                let c = self.review.camera(self.selection.focus.unwrap_or(0));
-                self.review.independent ^= true;
-                for &i in &ids {
-                    self.review.set(i, c)
+        if !self.review.open {
+            ui.horizontal(|ui| {
+                self.sync_control(ui);
+                if icon(ui, Icon::Compare, false, self.lang().review()).clicked() {
+                    self.toggle_review()
                 }
-            }
-            if ui.button("1:1  Z").clicked() {
-                self.act(Action::Zoom)
-            }
-            if !self.review.open && ui.button(l.review()).clicked() {
-                self.toggle_review()
-            }
-        });
+            });
+        }
         self.review.hover = None;
         let bounds = ui.available_rect_before_wrap();
         let cols = if ids.len() == 4 { 2 } else { ids.len().max(1) };
@@ -333,7 +367,8 @@ impl App {
             self.review.zoom(i)
         }
         let paint = ui.painter_at(r);
-        paint.rect_filled(r, 3., Color32::from_gray(13));
+        let pal = Palette::get(ui.ctx());
+        paint.rect_filled(r, 3., pal.canvas_bg);
         let frame = r.shrink2(vec2(3., 38.));
         let thumb = self
             .textures
@@ -389,20 +424,23 @@ impl App {
             r.center_top() + vec2(0., 6.),
             Align2::CENTER_TOP,
             p.name(),
-            Color32::WHITE,
+            pal.text_primary,
         );
         text(
             r.center_bottom() - vec2(0., 20.),
             Align2::CENTER_BOTTOM,
             p.info.exposure.clone(),
-            Color32::LIGHT_GRAY,
+            pal.text_secondary,
         );
-        text(
-            r.center_bottom() - vec2(0., 4.),
-            Align2::CENTER_BOTTOM,
-            "★".repeat(p.marks.rating.max(0) as usize),
-            Color32::GOLD,
-        );
+        let count = p.marks.rating.max(0) as i32;
+        for i in 0..count {
+            icons::star(
+                &paint,
+                r.center_bottom() + vec2((i as f32 - (count - 1) as f32 / 2.) * 12., -11.),
+                5.5,
+                pal.rating,
+            );
+        }
         if let Some(k) = color(&p.marks.label) {
             paint.rect_filled(
                 Rect::from_min_size(r.min + vec2(3., 26.), vec2(r.width() - 6., 4.)),
@@ -411,7 +449,7 @@ impl App {
             );
         }
         if p.rejected {
-            paint.rect_filled(frame, 0., Color32::from_black_alpha(115));
+            paint.rect_filled(frame, 0., pal.reject_scrim);
             text(
                 r.center(),
                 Align2::CENTER_CENTER,
@@ -420,7 +458,7 @@ impl App {
             );
         }
         if self.selection.focus == Some(i) {
-            paint.rect_stroke(r, 3., Stroke::new(2_f32, views::ACCENT), StrokeKind::Inside);
+            paint.rect_stroke(r, 3., Stroke::new(2_f32, pal.accent), StrokeKind::Inside);
         }
     }
 }

@@ -1,0 +1,139 @@
+# Loupers
+
+[English](README.md) | **简体中文**
+
+轻量、快速的桌面 RAW 选片与整理工具，使用 Rust（`egui` + `wgpu`）编写——面向本地目录与外接存储卡的直接选片工作流，无需导入图库或维护数据库。
+
+> **当前版本（`v0.1.0`）**：macOS 为主要支持平台（已在 Apple Silicon 上实测，Intel Mac 尚待验证）。Windows x64 与 Linux ARM64 已通过交叉编译检查，尚未完成目标系统运行验证。
+
+## 核心功能
+
+- **多根目录直连浏览** —— 直接浏览本地磁盘、外接硬盘与 SD 卡目录，无需导入或建立图库
+- **实时文件监听与跨目录搜索** —— 目录与侧车变动即时同步（macOS 基于 `FSEvents`），侧栏支持跨根目录快速检索
+- **常见格式支持** —— 通过内置 LibRaw 支持主流相机 RAW（`RAF`、`NEF`、`ARW`、`CR2`、`CR3`、`DNG` 等），并支持 `JPEG`、`PNG`、`HEIC`/`HEIF`/`HIF`、`TIFF`、`PSD`（视频交由外部应用打开；具体解码与写回能力取决于格式与系统）
+- **RAW + 伴随图配对去重** —— 同名 RAW 与 `JPG`/`HEIC`/`HIF` 合并为单张卡片（`+JPG` 角标），移入废纸篓、复制与重命名时成组联动处理
+- **预览视图与全宽大网格** —— 默认三栏（目录 + 1–3 列可调缩略图 + 主大图），按 `G` 切换全宽自适应大网格，双击照片即可返回预览
+- **省内存缩放检查** —— 支持滚轮/双指缩放与 `Z` 键 `1:1` 检查；默认 `1:1` 优先使用 RAW 内嵌高清预览（分辨率可能低于传感器原始分辨率），再回退半尺寸 RAW 解码，需全尺寸传感器解码时可加 `--full-demosaic`
+- **选片打标与 Adobe XMP 兼容** —— 支持 1–5 星评级、5 色标（Lightroom / Bridge 命名）、会话级拒绝或可选 XMP `-1` 持久化，以及 macOS 可撤销废纸篓（`Cmd+Z`）
+- **并排对比与连拍筛选** —— 选中 2–4 张自动并排对比（同步/独立缩放平移），支持连拍相似组扫描与全屏 Review（`R`，`K` 键保留焦点并拒绝同组其余照片）
+- **SD 卡双备份导入与批量重命名** —— 「复制到…」支持按日期/活动/相机/`JPG/` 目录规则同步写入主目录与备份目录；批量重命名支持实时预览与冲突拦截
+- **原生主题与双语界面** —— 支持跟随系统 / 深色 / 浅色外观，内置英文与简体中文界面
+
+## 实测表现（`v0.1.0`）
+
+以下为 Apple M4（macOS）上使用 Release `wgpu` 构建，针对真实富士 X-T3 存储卡（两个目录共 `1,371` 对 RAW+JPG，单张约 57–59 MB `.RAF`，`--read-only`）的实测数据：
+
+| 指标 | Loupers（`v0.1.0`） |
+| --- | --- |
+| Release 二进制体积 | **7.8 MB**（7.4 MiB，单文件，仅链接系统库） |
+| 缩略图滚动峰值内存（897 对） | **约 156 MB**（0 慢帧 `> 33.3 ms`） |
+| 缩放 / `1:1` 峰值内存（连续 5 张 `.RAF`） | **约 376 MB**（按需串行 `FullRes` 解码） |
+| 静置 CPU 占用 | **< 0.3%** |
+
+*滚动指标基于固定 4 列基准；缩放指标采用内嵌 4416 × 2944 JPEG 预览，非全尺寸传感器解拜耳。完整基准报告见 [`docs/`](docs/)。*
+
+## 使用原片前须知
+
+- 初次体验新目录或 SD 卡建议先加 `--read-only`。
+- **批量重命名没有 `Cmd+Z` 撤销**，执行前请核对预览列表并备份原片。
+- 开启 **拒绝写入 XMP (-1)** 会覆盖被拒绝照片原有的星级（取消拒绝写回 `0`）；默认会话级拒绝仅驻留内存，不改动磁盘。
+- 配对 RAW 移入废纸篓会一并移动伴随图与现有侧车（`<stem>.xmp` / `<filename>.xmp`）；撤销记录仅在本次运行会话内有效。
+
+## 快捷键与鼠标操作
+
+| 操作 | 功能 |
+| --- | --- |
+| `↑` `↓` `←` `→` | 切换选中照片（贴边最小滚动） |
+| `Cmd+A` / `Cmd+点击` / `Shift+点击` | 全选 / 切换多选 / 连续范围选择 |
+| `1`–`5` / `Cmd+0` | 设置星级（重复按键可清除）/ 清除星级 |
+| `6`–`0` / `-` | 设置色标（红至紫；重复按键可清除）/ 清除色标 |
+| `A` / `X`（`Del`） | 标记通过（绿色）/ 切换拒绝 |
+| `Opt+1`–`5` / `Opt+6`–`0` / `Opt+X` | 按星级 / 色标 / 已拒绝筛选 |
+| `C` / `G` / `Z` | 开关侧栏 / 切换大网格与预览 / 切换 `1:1` 与适应窗口 |
+| 滚轮 / 双指捏合 / 拖动 / 双击 | 缩放 / 平移 / 切换 `1:1`（大网格下双击进入预览） |
+| `R` / `[` `]` / `K` / `Esc` | 全屏对比 / 切换连拍组 / 保留焦点并拒绝其余 / 退出全屏 |
+| `Return` | 用选定的外部编辑器打开所选照片 |
+| `Cmd+Del` / `Cmd+Z` | 将配对文件组移入废纸篓 / 撤销上次删除 *（仅 macOS）* |
+
+*在 Windows / Linux 上用 `Ctrl`、`Alt` 对应 `Cmd`、`Opt`（废纸篓与撤销目前仅 macOS 支持）。*
+
+## 构建与运行
+
+### 环境要求
+- Rust 工具链（`cargo` / `rustc`）
+- **macOS**：Xcode Command Line Tools（内置 LibRaw `0.22.0` 通过 `cc` 编译，无需安装 `cmake` 或 `pkg-config`）
+
+```sh
+cargo build --release --locked
+./target/release/loupers
+
+# 以只读模式安全打开指定目录
+./target/release/loupers --read-only --folder "/path/to/photos" --folder-b "/path/to/other"
+```
+
+常用参数：
+- `--read-only` —— 禁用元数据写回、废纸篓/撤销、重命名与外部打开（「复制到…」导出至独立目标目录仍可用）
+- `--workers N` —— 调整缩略图/预览解码线程数（默认 `4`；`FullRes` 细节解码始终串行）
+- `--full-demosaic` —— 放大时强制使用全尺寸传感器 LibRaw 解码（内存与耗时显著增加）
+- OpenGL（`glow`）回退后端编译：`cargo build --release --locked -p loupers-ui --no-default-features --features backend-glow`
+
+本地校验：
+
+```sh
+cargo fmt --all --check
+cargo test --workspace --locked
+```
+
+## 平台支持差异
+
+| 功能 | macOS（Apple Silicon） | Windows / Linux |
+| --- | --- | --- |
+| 原生目录选择器 | 支持 | 手动输入路径 |
+| 可撤销废纸篓 | 支持 | 未实现 |
+| 外部编辑器发现 | 支持 | 系统默认程序打开 |
+| RAW XMP 侧车读写 | 支持 | 有跨平台实现（待运行验证） |
+| JPEG / PNG 嵌入写回 | 支持（无损） | 有跨平台实现（待运行验证） |
+| HEIC / TIFF / PSD 写回 | 支持（`ImageIO` 无损） | 未实现 |
+
+## 配置与自定义 EXIF 规则
+
+配置文件路径：
+- **macOS**：`~/Library/Application Support/Loupers/settings.json`
+- **Linux**：`~/.config/Loupers/settings.json`
+- **Windows**：`%APPDATA%\Loupers\settings.json`
+
+如需在本地覆盖特定机身或镜头的显示名称，可在 `settings.json` 同目录放置 `exif_rules.json`（结构参考 [`data/exif_rules.json`](data/exif_rules.json)），用户规则优先于内置规则生效。
+
+## 架构概览
+
+- **界面**：`egui`（`eframe` + `wgpu`，可选 `glow`），自绘矢量图标，跟随系统 / 深色 / 浅色主题
+- **解码**：内置 **LibRaw 0.22.0**、`zune-jpeg` 高清内嵌图直出、EXIF/DCT 缩略图与 macOS `ImageIO`
+- **元数据**：无损 XMP 写回（RAW 侧车 + JPEG/PNG/ImageIO 内嵌）及协议级 EXIF 清洗与 [`data/exif_rules.json`](data/exif_rules.json)
+- **文件监听**：`notify`（macOS 底层为 `FSEvents`）
+
+<details>
+<summary>四层无环 Cargo 工作区结构</summary>
+
+- `crates/loupers-core` —— 纯领域逻辑（目录索引、XMP、连拍聚类、归档规划、EXIF 规则）
+- `crates/loupers-media` —— 解码线程池、内存/磁盘缓存、LibRaw 封装与相似度特征提取
+- `crates/loupers-platform` —— 操作系统能力（目录选择器、可撤销废纸篓、ImageIO 元数据、编辑器发现、目录监听）
+- `crates/loupers-ui` —— `egui` 主壳、视口渲染、主题、矢量图标与多语言字典
+
+</details>
+
+## 后续路线
+
+- 大网格模式下按 `Space` 悬浮大图快速缩放预览
+- macOS `.app` 应用打包与预编译发行版
+- Windows / Linux 目标系统运行验证与原生能力补齐
+
+## 参与贡献
+
+欢迎提交 Issue、Bug 反馈与功能建议。
+
+如果遇到副厂镜头、转接环或机身在 EXIF 中显示不理想，欢迎直接向 [`data/exif_rules.json`](data/exif_rules.json) 提交 Pull Request——运行 `cargo test --workspace --locked` 会自动校验格式与重复项。
+
+## 致谢
+
+- **[Imagin RAW](https://github.com/cristibaluta/Imagin-Raw)**（作者 Cristian Baluta）—— 启发了 Loupers 的核心交互、布局理念与轻量级设计目标的原生 macOS RAW 浏览工具。
+- **[LibRaw](https://www.libraw.org/)**（内置 `0.22.0`，许可协议见 `crates/loupers-media/vendor`）、**[egui / eframe](https://github.com/emilk/egui)** 与 **[wgpu](https://wgpu.rs/)**。

@@ -1,5 +1,5 @@
 mod fast;
-pub use fast::inspect;
+pub use fast::{inspect, inspect_with_rules};
 pub mod cache;
 mod extract;
 pub mod fixtures;

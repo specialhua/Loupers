@@ -1,0 +1,17 @@
+{
+  "empty_placeholders": ["----", "---", "--", "N/A", "Unknown", "None"],
+  "make_aliases": {
+    "NIKON CORPORATION": "Nikon",
+    "OLYMPUS IMAGING CORP.": "Olympus",
+    "OLYMPUS CORPORATION": "Olympus",
+    "OM Digital Solutions": "OM System",
+    "FUJIFILM": "Fujifilm",
+    "SONY": "Sony",
+    "Panasonic": "Panasonic",
+    "RICOH IMAGING COMPANY, LTD.": "Ricoh",
+    "LEICA CAMERA AG": "Leica",
+    "HASSELBLAD": "Hasselblad"
+  },
+  "camera_overrides": [],
+  "lens_overrides": []
+}

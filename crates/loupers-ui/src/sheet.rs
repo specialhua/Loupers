@@ -85,13 +85,30 @@ fn options(ui: &mut Ui, opt: &mut Options, l: Lang) {
 impl App {
     pub fn archive_buttons(&mut self, ui: &mut Ui, context: bool) {
         let l = self.lang();
-        for (rename, name) in [(false, l.copy()), (true, l.rename())] {
+        for (rename, name) in if context {
+            [(false, l.copy()), (true, l.rename())]
+        } else {
+            [(true, l.rename()), (false, l.copy())]
+        } {
             let enabled = if rename {
                 !self.read_only && !self.selection.ids.is_empty()
             } else {
                 !self.files.is_empty()
             };
-            if ui.add_enabled(enabled, Button::new(name)).clicked() {
+            let response = if context {
+                ui.add_enabled(enabled, Button::new(name))
+            } else {
+                ui.add_enabled_ui(enabled, |ui| {
+                    icon(
+                        ui,
+                        if rename { Icon::Rename } else { Icon::Copy },
+                        false,
+                        name,
+                    )
+                })
+                .inner
+            };
+            if response.clicked() {
                 self.sheet.mode = Some(rename);
                 self.sheet.scope = if self.selection.ids.is_empty() { 2 } else { 0 };
                 if context {
@@ -125,6 +142,7 @@ impl App {
         })
     }
     pub fn archive_sheet(&mut self, ctx: &Context) {
+        let pal = Palette::get(ctx);
         let l = self.lang();
         if let Some(job) = &self.sheet.job {
             if job.worker.is_finished() {
@@ -228,7 +246,7 @@ impl App {
                             Ok(rows) => {
                                 let conflict = rows.iter().any(|r| r.conflict);
                                 if conflict {
-                                    ui.colored_label(Color32::LIGHT_RED, l.conflicts());
+                                    ui.colored_label(pal.status_error, l.conflicts());
                                     ok = false
                                 }
                                 ScrollArea::vertical()
@@ -249,9 +267,9 @@ impl App {
                                             ui.add(
                                                 Label::new(RichText::new(text).color(
                                                     if row.conflict {
-                                                        Color32::LIGHT_RED
+                                                        pal.status_error
                                                     } else {
-                                                        Color32::LIGHT_GRAY
+                                                        pal.text_secondary
                                                     },
                                                 ))
                                                 .truncate(),
@@ -270,10 +288,7 @@ impl App {
                             }
                             Err(e) => {
                                 ok = false;
-                                ui.colored_label(
-                                    Color32::LIGHT_RED,
-                                    format!("{} • {e}", l.failed()),
-                                );
+                                ui.colored_label(pal.status_error, format!("{} • {e}", l.failed()));
                             }
                         }
                     } else if let Some(p) = files.first() {
@@ -288,10 +303,7 @@ impl App {
                             }
                             Err(e) => {
                                 ok = false;
-                                ui.colored_label(
-                                    Color32::LIGHT_RED,
-                                    format!("{} • {e}", l.failed()),
-                                );
+                                ui.colored_label(pal.status_error, format!("{} • {e}", l.failed()));
                             }
                         }
                     }

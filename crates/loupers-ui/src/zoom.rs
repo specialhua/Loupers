@@ -134,7 +134,7 @@ impl ZoomRun {
         }
         if n < 5 {
             a.select(self.rows[n], Modifiers::NONE);
-            a.scroll_to = true;
+            a.scroll_to = Some(ScrollTo::Center);
             self.step = Step::Preview;
             self.since = Instant::now();
             return;

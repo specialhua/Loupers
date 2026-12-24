@@ -4,6 +4,46 @@
 ))]
 compile_error!("select exactly one renderer");
 mod bench;
+mod chrome;
+mod icons;
+mod theme;
+use icons::{button as icon, Icon};
+use theme::{Palette, ThemeSetting};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ScrollTo {
+    Reveal,
+    Center,
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ViewMode {
+    Grid,
+    Preview,
+    PreviewCompare,
+    Review,
+}
+impl App {
+    fn chrome(&mut self, ctx: &Context) {
+        self.header(ctx);
+        // Reserve the full sidebar before placing the adjacent browse footer.
+        if self.sidebar {
+            self.side(ctx);
+        }
+        self.footer(ctx);
+    }
+
+    fn mode(&self) -> ViewMode {
+        if self.review.open {
+            ViewMode::Review
+        } else if !self.settings.compact {
+            ViewMode::Grid
+        } else if (2..=4).contains(&self.selection.ids.len()) {
+            ViewMode::PreviewCompare
+        } else {
+            ViewMode::Preview
+        }
+    }
+}
 /// A nonzero delay requests a single pass in egui 0.31. Immediate requests
 /// always schedule a second pass, unnecessary for data that's already ready.
 fn ready(ctx: &Context) {
@@ -25,6 +65,151 @@ use textures::Textures;
 type Key = (PhotoId, DecodeTier);
 const THUMB: DecodeTier = DecodeTier::Thumb256;
 const PREVIEW: DecodeTier = DecodeTier::PreviewScreen;
+const SFNS: &str = "/System/Library/Fonts/SFNS.ttf";
+fn studio_fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = fs::read(SFNS) {
+        fonts
+            .font_data
+            .insert("Studio".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "Studio".into());
+    }
+    fonts
+}
+
+fn pingfang() -> Option<&'static [u8]> {
+    // Keep one backing allocation. epaint can borrow static slices without cloning the TTC.
+    static DATA: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        if let Ok(b) = fs::read("/System/Library/Fonts/PingFang.ttc") {
+            return Some(b);
+        }
+        // Newer macOS installs use versioned MobileAsset folders with hashed names.
+        for dir in fs::read_dir("/System/Library/AssetsV2").ok()?.flatten() {
+            if !dir
+                .file_name()
+                .to_string_lossy()
+                .starts_with("com_apple_MobileAsset_Font")
+            {
+                continue;
+            }
+            if let Ok(assets) = fs::read_dir(dir.path()) {
+                for asset in assets.flatten() {
+                    if let Ok(b) = fs::read(asset.path().join("AssetData/PingFang.ttc")) {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        None
+    })
+    .as_deref()
+}
+fn add_cjk(fonts: &mut FontDefinitions) -> bool {
+    if let Some(bytes) = pingfang() {
+        // Positive shifts down. Calibrated against the rendered SFNS and Hack glyph bounds.
+        for (family, name, offset) in [
+            (
+                FontFamily::Proportional,
+                "CJK",
+                if fonts.font_data.contains_key("Studio") {
+                    0.024
+                } else {
+                    0.
+                },
+            ),
+            (FontFamily::Monospace, "CJK-Mono", -0.022),
+        ] {
+            let mut data = FontData::from_static(bytes);
+            data.tweak.y_offset_factor = offset;
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            fonts.families.get_mut(&family).unwrap().push(name.into());
+        }
+        return true;
+    }
+    for file in [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ] {
+        if let Ok(b) = fs::read(file) {
+            fonts
+                .font_data
+                .insert("CJK".into(), Arc::new(FontData::from_owned(b)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts.families.get_mut(&family).unwrap().push("CJK".into());
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mixed_script_alignment() {
+    if pingfang().is_none() || !Path::new(SFNS).exists() {
+        return;
+    }
+    let mut fonts = studio_fonts();
+    assert!(add_cjk(&mut fonts));
+    assert_eq!(
+        fonts.font_data["CJK"].font.as_ptr(),
+        fonts.font_data["CJK-Mono"].font.as_ptr()
+    );
+    let mut worst = 0f32;
+    for scale in [1., 2.] {
+        let ctx = Context::default();
+        ctx.set_fonts(fonts.clone());
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run(input, |ctx| {
+            ctx.fonts(|f| {
+                for size in [12., 13., 14., 16.] {
+                    for (id, latin, cjk) in [
+                        (FontId::proportional(size), "897", "张照片"),
+                        (FontId::proportional(size), "2", "个来源"),
+                        (FontId::monospace(size), "16.7", "网格"),
+                    ] {
+                        let text = format!("{latin} {cjk}");
+                        assert!(text.chars().all(|ch| f.has_glyph(&id, ch)));
+                        let galley = f.layout_no_wrap(text, id, Color32::WHITE);
+                        let row = &galley.rows[0];
+                        let vertices = &row.visuals.mesh.vertices;
+                        let center = |v: &[epaint::Vertex]| {
+                            v.iter()
+                                .fold(Rect::NOTHING, |mut bounds, v| {
+                                    bounds.extend_with(v.pos);
+                                    bounds
+                                })
+                                .center()
+                                .y
+                        };
+                        let (digits, han) = vertices.split_at(latin.len() * 4);
+                        let delta = center(digits) - center(han);
+                        println!("{scale}x {size} {latin} {cjk} {delta}");
+                        worst = worst.max(delta.abs());
+                    }
+                }
+            })
+        });
+    }
+    assert!(worst <= 1., "maximum visual center error: {worst} pt");
+}
+
 fn main() -> eframe::Result {
     let entered = epoch();
     let launch = std::env::var("M0_LAUNCH")
@@ -109,7 +294,7 @@ fn main() -> eframe::Result {
         opts,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            ctx.set_visuals(Visuals::dark());
+            theme::install(&ctx, settings.theme, auto);
             // In a benchmark each update must correspond to one submitted frame.
             if auto {
                 ctx.options_mut(|opt| opt.max_passes = std::num::NonZeroUsize::MIN);
@@ -127,26 +312,9 @@ fn main() -> eframe::Result {
                 demosaic,
             );
             let ctx = cc.egui_ctx.clone();
-            let mut fonts = FontDefinitions::default();
-            for (name, file) in [("Studio", "/System/Library/Fonts/SFNS.ttf")] {
-                if let Ok(bytes) = std::fs::read(file) {
-                    fonts
-                        .font_data
-                        .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-                    let family = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
-                    if name == "Studio" {
-                        family.insert(0, name.into())
-                    } else {
-                        family.push(name.into())
-                    }
-                }
-            }
+            let fonts = studio_fonts();
             ctx.set_fonts(fonts.clone());
-            ctx.style_mut(|s| {
-                s.visuals.panel_fill = Color32::from_gray(26);
-                s.visuals.selection.bg_fill = Color32::from_rgb(46, 91, 110);
-                s.spacing.item_spacing = vec2(6., 5.);
-            });
+
             let mut app = App::create(
                 ctx,
                 settings,
@@ -220,7 +388,7 @@ struct App {
     bench: Option<bench::Bench>,
     auto: bool,
     sidebar: bool,
-    scroll_to: bool,
+    scroll_to: Option<ScrollTo>,
     cols: usize,
     undo: Vec<loupers_platform::Batch>,
     editors: Vec<String>,
@@ -276,7 +444,7 @@ impl App {
             last: Instant::now(),
             bench,
             sidebar: true,
-            scroll_to: false,
+            scroll_to: None,
             cols: 1,
             undo: vec![],
             editors: loupers_platform::editors(),
@@ -316,7 +484,7 @@ impl App {
         if self.bench.is_none() {
             if let Some(&first) = self.order.first() {
                 self.select(first, Modifiers::NONE);
-                self.scroll_to = true;
+                self.scroll_to = Some(ScrollTo::Center);
             }
         }
         self.save();
@@ -419,31 +587,8 @@ impl App {
     }
     fn ensure_fonts(&mut self) {
         if let Some(mut fonts) = self.fonts.take() {
-            for file in [
-                "/System/Library/Fonts/PingFang.ttc",
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/STHeiti Light.ttc",
-                "/Library/Fonts/Arial Unicode.ttf",
-                "C:/Windows/Fonts/msyh.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            ] {
-                if let Ok(b) = fs::read(file) {
-                    fonts
-                        .font_data
-                        .insert("CJK".into(), Arc::new(FontData::from_owned(b)));
-                    fonts
-                        .families
-                        .get_mut(&FontFamily::Proportional)
-                        .unwrap()
-                        .push("CJK".into());
-                    fonts
-                        .families
-                        .get_mut(&FontFamily::Monospace)
-                        .unwrap()
-                        .push("CJK".into());
-                    self.ctx.set_fonts(fonts);
-                    break;
-                }
+            if add_cjk(&mut fonts) {
+                self.ctx.set_fonts(fonts);
             }
         }
     }
@@ -518,7 +663,10 @@ impl App {
     fn plan(&mut self, ctx: &Context, visible: Vec<usize>, prefetch: Vec<usize>) {
         let mut jobs = vec![];
         let tiles = self.tiles();
-        if !tiles.is_empty() {
+        if self.mode() == ViewMode::Grid {
+            self.textures.release_full(&[]);
+            self.debounce.retain(&[]);
+        } else if !tiles.is_empty() {
             let mut busy = self.textures.uploading() || self.pending.iter().any(|k| k.1 == FULL);
             for i in tiles {
                 jobs.push((i, PREVIEW, Priority::Preview));
@@ -567,7 +715,10 @@ impl App {
     }
     fn drain(&mut self, ctx: &Context) {
         let tiles = self.tiles();
-        let full: Vec<_> = if tiles.is_empty() {
+        let grid = self.mode() == ViewMode::Grid;
+        let full: Vec<_> = if grid {
+            vec![]
+        } else if tiles.is_empty() {
             self.selection
                 .focus
                 .filter(|_| zoom::wants_detail(self.zoom))
@@ -589,6 +740,9 @@ impl App {
             }
             let k = (j.id, j.tier);
             self.pending.remove(&k);
+            if grid && j.tier != THUMB {
+                continue;
+            }
             if j.tier == FULL && !full.contains(&j.id) {
                 continue;
             }
@@ -650,38 +804,30 @@ impl eframe::App for App {
         {
             self.ensure_fonts()
         }
-        self.drain(ctx);
-        self.textures.pump(ctx);
-        if !self.auto && !self.sheet.active() && !ctx.wants_keyboard_input() {
+        if !self.sheet.active() {
+            self.poll_scan();
+        }
+        if !self.auto
+            && !self.sheet.active()
+            && !ctx.wants_keyboard_input()
+            && !ctx.memory(|m| m.any_popup_open())
+        {
             self.shortcuts(ctx)
         }
-        if self.review.open {
+        self.drain(ctx);
+        self.textures.pump(ctx);
+        if self.mode() == ViewMode::Review {
             self.overlay(ctx);
             return;
         }
-        if !self.settings.compact || self.bench.is_some() {
-            self.toolbar(ctx)
-        } else if self.hud || !self.status.is_empty() {
-            TopBottomPanel::top("feedback").show(ctx, |ui| self.feedback(ui));
-        }
+        let old_theme = self.settings.theme;
+        self.chrome(ctx);
         if self.review.open {
             ctx.request_repaint();
             return;
         }
-        if self.sidebar {
-            self.side(ctx)
-        }
-        if self.settings.compact && self.bench.is_none() {
+        if matches!(self.mode(), ViewMode::Preview | ViewMode::PreviewCompare) {
             self.viewer(ctx)
-        } else if let Some(i) = self.selection.focus {
-            if self.tiles().is_empty() {
-                self.review.hover = None;
-                self.preview(ctx, i)
-            } else {
-                SidePanel::right("compare")
-                    .exact_width(ctx.available_rect().width() * 0.66)
-                    .show(ctx, |ui| self.compare(ui));
-            }
         }
         let end = self.grid(ctx, self.bench.as_ref().map(|b| b.offset));
         if let Some(action) = self.context_action.take() {
@@ -689,6 +835,9 @@ impl eframe::App for App {
         }
         if !self.auto {
             self.archive_sheet(ctx)
+        }
+        if self.settings.theme != old_theme {
+            self.settings.theme.apply(ctx);
         }
         if let Some(mut z) = self.zoom_run.take() {
             z.advance(ctx, self);
@@ -751,10 +900,9 @@ fn culling_session() {
         };
         let _ = ctx.run(input, |ctx| {
             app.shortcuts(ctx);
-            app.toolbar(ctx);
-            app.side(ctx);
-            if let Some(i) = app.selection.focus {
-                app.preview(ctx, i)
+            app.chrome(ctx);
+            if app.mode() != ViewMode::Grid {
+                app.viewer(ctx)
             }
             app.grid(ctx, None);
         });
@@ -873,15 +1021,37 @@ fn grid_input_and_cjk() {
     for _ in 0..60 {
         run(&mut a, vec![])
     }
+    // A fully visible horizontal neighbor must not move a scrolled viewport.
+    let before = a.grid_offset;
+    let row = (before / 144.).ceil() as usize;
+    a.select(row * a.cols, Modifiers::NONE);
+    a.act(actions::Action::Move(1));
+    run(&mut a, vec![]);
+    assert_eq!(a.grid_offset, before);
     a.select(a.cols * 8, Modifiers::NONE);
     a.act(actions::Action::Move(a.cols as isize));
     run(&mut a, vec![]);
     assert!(
-        (a.grid_offset - (9. * 144. + 72. - 294.)).abs() < 1.,
+        (a.grid_offset - (10. * 144. - 588.)).abs() < 1.,
         "{}",
         a.grid_offset
     );
 
+    a.select(a.cols * 6, Modifiers::NONE);
+    a.act(actions::Action::Move(-(a.cols as isize)));
+    run(&mut a, vec![]);
+    assert_eq!(a.grid_offset, 5. * 144.);
+    let focused = a.selection.focus.unwrap();
+    a.settings.columns = 2;
+    a.act(actions::Action::Grid);
+    run(&mut a, vec![]);
+    assert_eq!(a.grid_offset, (focused / 2) as f32 * 144. + 72. - 294.);
+    a.set_columns(1);
+    run(&mut a, vec![]);
+    assert_eq!(a.grid_offset, focused as f32 * 194. + 97. - 294.);
+    a.act(actions::Action::Grid);
+    run(&mut a, vec![]);
+    assert_eq!(a.grid_offset, 5. * 144. + 72. - 294.);
     let drag = |app: &mut App, x, y, z| {
         let pt = pos2(x, y);
         let end = pos2(x, z);
@@ -908,4 +1078,256 @@ fn grid_input_and_cjk() {
     run(&mut a, vec![]);
     drag(&mut a, 798., 410., 75.);
     assert!(a.grid_offset < 900., "date map {}", a.grid_offset);
+}
+
+#[cfg(test)]
+mod browsing_tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, Context, App) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            fs::write(
+                dir.path().join(format!("{i}.jpg")),
+                loupers_media::fixtures::jpeg(7, 1),
+            )
+            .unwrap();
+        }
+        let ctx = Context::default();
+        let a = App::create(
+            ctx.clone(),
+            Settings {
+                last: dir.path().into(),
+                compact: false,
+                ..Default::default()
+            },
+            Pool::new(1, || {}),
+            Arc::default(),
+            true,
+            None,
+            true,
+            FontDefinitions::default(),
+        );
+        (dir, ctx, a)
+    }
+    #[test]
+    fn exif_readout_keeps_controls_and_skips_missing_fields() {
+        let (_dir, ctx, mut a) = fixture();
+        a.settings.compact = true;
+        a.inspect = true;
+        let full = Info {
+            camera: "Camera".into(),
+            lens: "Lens".repeat(40),
+            aperture: "f/2".into(),
+            iso: "ISO 100".into(),
+            shutter: "1/50 s".into(),
+            ev: "0 EV".into(),
+            focal: "23mm".into(),
+            ..Default::default()
+        };
+        for width in [276., 820.] {
+            for mut info in [
+                Info::default(),
+                Info {
+                    iso: "ISO 100".into(),
+                    ..Default::default()
+                },
+                full.clone(),
+            ] {
+                info.exposure = "Review summary".into();
+                a.files[0].info = info.clone();
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| a.single(ui, 0));
+                    },
+                );
+                let mut text = Vec::new();
+                let mut dots = 0;
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        Shape::Text(t) => {
+                            let s = t.galley.text();
+                            if s == "X" || s == "23mm" {
+                                assert!(
+                                    t.pos.x >= 0. && t.pos.x + t.galley.size().x <= width,
+                                    "{s} at {:?} of {width}",
+                                    t.pos
+                                );
+                            }
+                            text.push(s);
+                        }
+                        Shape::Circle(c) if views::COLORS.contains(&c.fill) => {
+                            dots += 1;
+                            assert!(c.center.x + c.radius <= width);
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(dots, 5);
+                assert!(text.contains(&"X"));
+                assert!(!text.contains(&"Review summary"));
+                assert_eq!(text.contains(&"23mm"), !info.focal.is_empty());
+                assert_eq!(
+                    text.iter().any(|t| t.contains("ISO 100")),
+                    !info.iso.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_only_schedules_thumbnails() {
+        let (_dir, ctx, mut a) = fixture();
+        a.zoom = 0.;
+        let id = a.ids[0];
+        a.textures.put(&ctx, (id, PREVIEW), [1, 1], &[255; 4]);
+        for count in [1, 2, 4] {
+            a.selection.ids = (0..count).collect();
+            assert_eq!(a.mode(), ViewMode::Grid);
+            assert!(a.tiles().is_empty());
+            a.plan(&ctx, vec![0, 1], vec![2]);
+            assert_eq!(a.pending.len(), 3);
+            assert!(a.pending.iter().all(|&(_, tier)| tier == THUMB));
+        }
+        a.act(actions::Action::Grid);
+        assert_eq!(a.mode(), ViewMode::PreviewCompare);
+        a.select(0, Modifiers::NONE);
+        assert_eq!(a.mode(), ViewMode::Preview);
+        a.zoom = 0.;
+        a.plan(&ctx, vec![], vec![]);
+        assert!(a.pending.contains(&(id, FULL)));
+        a.act(actions::Action::Grid);
+        a.plan(&ctx, vec![], vec![]);
+        a.drain(&ctx);
+        assert!(!a.textures.uploading() && a.textures.full(id).is_none());
+    }
+    #[test]
+    fn grid_double_click_opens_clicked_photo() {
+        let (_dir, ctx, mut a) = fixture();
+        let pos = pos2(235., 70.);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    a.grid(ctx, None);
+                },
+            );
+        };
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false, true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(a.mode(), ViewMode::Preview);
+        assert_eq!(a.selection.focus, Some(1));
+        assert_eq!(a.scroll_to, Some(ScrollTo::Center));
+    }
+    fn assert_footer_alignment(ctx: &Context, sidebar: bool) {
+        let panel = |id| {
+            containers::panel::PanelState::load(ctx, Id::new(id))
+                .unwrap()
+                .rect
+        };
+        let screen = ctx.screen_rect();
+        let browse = panel("browse");
+        assert_eq!(browse.bottom(), screen.bottom());
+        assert_eq!(browse.height(), 40.);
+        assert_eq!(browse.right(), screen.right());
+        if sidebar {
+            let sources = panel("sources");
+            assert_eq!(sources.y_range(), browse.y_range());
+            assert_eq!(sources.left(), screen.left());
+            assert_eq!(sources.right(), browse.left());
+            assert_eq!(
+                sources.width(),
+                if screen.width() < 940. { 170. } else { 184. }
+            );
+        } else {
+            assert_eq!(browse.left(), screen.left());
+        }
+    }
+    #[test]
+    fn chrome_keeps_viewport_stable() {
+        let (_dir, ctx, mut a) = fixture();
+        for width in [680., 1320., 2400.] {
+            for sidebar in [true, false] {
+                a.sidebar = sidebar;
+                let mut bounds = None;
+                for grid in [true, false, true] {
+                    a.settings.compact = !grid;
+                    let _ = ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            a.chrome(ctx);
+                            assert_footer_alignment(ctx, sidebar);
+                            let rect = ctx.available_rect();
+                            assert_eq!(rect.height(), 520.);
+                            assert_eq!(*bounds.get_or_insert(rect), rect);
+                            if !grid {
+                                a.viewer(ctx);
+                            }
+                            a.grid(ctx, None);
+                        },
+                    );
+                    if grid && width > 2000. {
+                        assert_eq!(a.cols, if sidebar { 13 } else { 14 });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_modes_keep_hud_and_settings_clickable() {
+        let (_dir, ctx, mut a) = fixture();
+        // Enable input without triggering any persistent preference changes.
+        a.auto = false;
+        for grid in [true, false] {
+            a.settings.compact = !grid;
+            a.hud = false;
+            for pos in [pos2(656., 400.), pos2(656., 20.)] {
+                let mut events = vec![Event::PointerMoved(pos)];
+                for pressed in [true, false] {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                for event in events {
+                    let _ = ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 420.))),
+                            events: vec![event],
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            a.chrome(ctx);
+                            assert_footer_alignment(ctx, true);
+                        },
+                    );
+                }
+                assert!(a.hud);
+            }
+            assert!(ctx.memory(|m| m.any_popup_open()));
+            ctx.memory_mut(|m| m.close_popup());
+        }
+    }
 }

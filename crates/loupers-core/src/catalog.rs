@@ -60,6 +60,11 @@ pub struct Marks {
 pub struct Info {
     pub camera: String,
     pub lens: String,
+    pub focal: String,
+    pub aperture: String,
+    pub shutter: String,
+    pub iso: String,
+    pub ev: String,
     pub exposure: String,
     pub date: String,
     pub resolution: String,

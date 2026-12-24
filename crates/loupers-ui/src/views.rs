@@ -7,7 +7,6 @@ pub const COLORS: [Color32; 5] = [
     Color32::from_rgb(87, 161, 249),
     Color32::from_rgb(177, 130, 232),
 ];
-pub const ACCENT: Color32 = Color32::from_rgb(88, 163, 255);
 pub fn uv() -> Rect {
     Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
 }
@@ -18,21 +17,21 @@ fn draw(p: &Painter, r: Rect, t: TextureHandle) {
     p.image(t.id(), fit(r, t.size_vec2()), uv(), Color32::WHITE);
 }
 fn marks(ui: &mut Ui, p: &Photo, act: &mut Option<Action>) {
+    let pal = Palette::get(ui.ctx());
     ui.spacing_mut().item_spacing.x = 3.;
     for n in 1..=5 {
-        let color = if p.marks.rating >= n {
-            Color32::GOLD
-        } else {
-            Color32::from_gray(91)
-        };
-        if ui
-            .add(
-                Button::new(RichText::new("★").color(color).size(15.))
-                    .frame(false)
-                    .small(),
-            )
-            .clicked()
-        {
+        let (r, res) = ui.allocate_exact_size(vec2(15., 18.), Sense::click());
+        icons::star(
+            ui.painter(),
+            r.center(),
+            7.,
+            if p.marks.rating >= n || res.hovered() {
+                pal.rating
+            } else {
+                pal.border
+            },
+        );
+        if res.clicked() {
             *act = Some(Action::Rate(n))
         }
     }
@@ -49,187 +48,136 @@ fn marks(ui: &mut Ui, p: &Photo, act: &mut Option<Action>) {
         }
     }
     if ui
-        .selectable_label(p.rejected, RichText::new("X").color(COLORS[0]))
+        .selectable_label(p.rejected, RichText::new("X").color(pal.status_error))
         .clicked()
     {
         *act = Some(Action::Reject)
     }
 }
-impl App {
-    pub fn toolbar(&mut self, ctx: &Context) {
-        let l = self.lang();
-        TopBottomPanel::top("tools").show(ctx, |ui| {
-            ui.add_space(5.);
-            ui.horizontal_wrapped(|ui| {
-                if self.bench.is_some() {
-                    ui.disable()
-                }
-                self.controls(ui, l);
-                ui.toggle_value(&mut self.hud, l.stats());
-            });
-            ui.add_space(4.);
-            self.feedback(ui)
+fn exif_bar(ui: &mut Ui, p: &Photo, act: &mut Option<Action>) {
+    let info = &p.info;
+    let join = |a: &str, b: &str| {
+        [a, b]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("    ")
+    };
+    let first = join(&info.aperture, &info.iso);
+    let second = join(&info.shutter, &info.ev);
+    let exposure = !first.is_empty() || !second.is_empty();
+    let optics = !info.camera.is_empty() || !info.lens.is_empty() || !info.focal.is_empty();
+    let pal = Palette::get(ui.ctx());
+    // Reserve the entire rating cluster before allocating text. Narrow previews
+    // keep the same controls right-aligned on their own row.
+    const MARKS: f32 = 224.;
+    let width = ui.available_width();
+    let stacked = width < MARKS + if exposure && optics { 315. } else { 168. };
+    let metadata_width = if stacked { width } else { width - MARKS - 8. };
+    let mut controls = |ui: &mut Ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(MARKS, 22.),
+                Layout::left_to_right(Align::Center),
+                |ui| marks(ui, p, act),
+            );
         });
-    }
-    pub fn feedback(&mut self, ui: &mut Ui) {
-        let l = self.lang();
-        if self.hud {
-            self.show_stats(ui, l)
-        }
-        if !self.status.is_empty() {
-            ui.horizontal(|ui| {
-                ui.colored_label(Color32::LIGHT_YELLOW, &self.status);
-                if ui.small_button(l.dismiss()).clicked() {
-                    self.status.clear()
-                }
-            });
-        }
-    }
-    fn controls(&mut self, ui: &mut Ui, l: Lang) {
-        if ui.selectable_label(self.sidebar, l.folders()).clicked() {
-            self.act(Action::Sidebar)
-        }
-        if ui
-            .button(if self.settings.compact {
-                l.large()
+    };
+    let metadata = |ui: &mut Ui| {
+        if exposure {
+            let w = if optics {
+                (metadata_width * 0.4).min(178.)
             } else {
-                l.compact()
-            })
-            .clicked()
-        {
-            self.act(Action::Grid)
+                metadata_width
+            };
+            ui.allocate_ui_with_layout(vec2(w, 40.), Layout::top_down(Align::Min), |ui| {
+                if !first.is_empty() {
+                    ui.add(Label::new(RichText::new(&first).strong().size(14.)).truncate())
+                        .on_hover_text(&first);
+                }
+                if !second.is_empty() {
+                    ui.add(Label::new(&second).truncate())
+                        .on_hover_text(&second);
+                }
+            });
         }
-        ui.separator();
-        self.filters(ui, l);
-        ui.weak(format!(
-            "{} / {}    {} {}",
-            self.order.len(),
-            self.files.len(),
-            self.selection.ids.len(),
-            l.selected()
-        ));
-        self.preferences(ui, l);
-        self.tools(ui);
-    }
-    fn tools(&mut self, ui: &mut Ui) {
-        if !self.auto && !self.sheet.active() {
-            self.burst_tools(ui);
-            self.archive_buttons(ui, false)
+        if exposure && optics {
+            ui.separator();
         }
-    }
-    fn filters(&mut self, ui: &mut Ui, l: Lang) {
-        let mut dirty = false;
-        ui.menu_button(l.filter(), |ui| {
-            dirty |= ui
-                .add(
-                    TextEdit::singleline(&mut self.filter.text)
-                        .desired_width(118.)
-                        .hint_text(l.filename()),
-                )
-                .changed();
-
-            for n in 0..5 {
-                dirty |= ui
-                    .checkbox(
-                        &mut self.filter.ratings[n],
-                        format!("{} {}", n + 1, l.star()),
-                    )
-                    .changed()
-            }
-            ui.separator();
-            for (n, label) in l.colors().iter().enumerate() {
-                dirty |= ui.checkbox(&mut self.filter.labels[n], *label).changed()
-            }
-            dirty |= ui
-                .checkbox(&mut self.filter.rejected, l.rejected())
-                .changed();
-            if ui.button(l.clear()).clicked() {
-                self.filter.ratings = [false; 5];
-                self.filter.labels = [false; 5];
-                self.filter.rejected = false;
-                dirty = true
-            }
-        });
-        ui.menu_button(l.sort(self.filter.sort), |ui| {
-            for mode in [
-                Sort::Name,
-                Sort::Capture,
-                Sort::Modified,
-                Sort::Rating,
-                Sort::Size,
-            ] {
-                dirty |= ui
-                    .radio_value(&mut self.filter.sort, mode, l.sort(mode))
-                    .changed()
-            }
-            dirty |= ui.checkbox(&mut self.filter.reverse, l.reverse()).changed();
-        });
-        if dirty {
-            self.reorder()
+        if optics {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 40.),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    if !info.camera.is_empty() {
+                        ui.add(
+                            Label::new(RichText::new(&info.camera).strong().size(14.)).truncate(),
+                        )
+                        .on_hover_text(&info.camera);
+                    }
+                    if !info.lens.is_empty() || !info.focal.is_empty() {
+                        ui.horizontal(|ui| {
+                            let pill = ui.painter().layout_no_wrap(
+                                info.focal.clone(),
+                                FontId::proportional(11.),
+                                pal.text_primary,
+                            );
+                            if !info.lens.is_empty() {
+                                let reserve = if info.focal.is_empty() {
+                                    0.
+                                } else {
+                                    pill.size().x + 12. + ui.spacing().item_spacing.x
+                                };
+                                let max = (ui.available_width() - reserve).max(0.);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(max);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&info.lens).color(pal.text_secondary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&info.lens);
+                                });
+                            }
+                            if !info.focal.is_empty() {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(pill.size().x + 12., 18.),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 9., pal.card_hover);
+                                ui.painter().galley(
+                                    rect.center() - pill.size() * 0.5,
+                                    pill,
+                                    pal.text_primary,
+                                );
+                            }
+                        });
+                    }
+                },
+            );
         }
-    }
-    fn preferences(&mut self, ui: &mut Ui, l: Lang) {
-        ui.menu_button(l.settings(), |ui| {
-            ui.toggle_value(&mut self.hud, l.stats());
-            ui.separator();
-            let mut changed = false;
-            for (key, label) in [
-                (LangSetting::Auto, "Auto"),
-                (LangSetting::En, "English"),
-                (LangSetting::ZhHans, "简体中文"),
-            ] {
-                changed |= ui
-                    .radio_value(&mut self.settings.language, key, label)
-                    .changed();
-            }
-            ui.separator();
-            for (set, name) in [
-                (LabelSet::Lightroom, "Lightroom"),
-                (LabelSet::Bridge, "Bridge"),
-            ] {
-                changed |= ui
-                    .radio_value(&mut self.settings.label_set, set, name)
-                    .changed();
-            }
-            changed |= ui
-                .checkbox(&mut self.settings.persist_reject, l.persist())
-                .changed();
-            if changed {
-                self.ensure_fonts();
-                self.save();
-                self.ctx.request_repaint()
-            }
-        });
-
-        ui.menu_button(l.editor(), |ui| {
-            let mut changed = ui
-                .radio_value(&mut self.settings.editor, None, l.system())
-                .changed();
-            for e in &self.editors {
-                let name = Path::new(e).file_stem().unwrap().to_string_lossy();
-                changed |= ui
-                    .radio_value(&mut self.settings.editor, Some(e.clone()), name)
-                    .changed()
-            }
-            if changed {
-                self.save()
-            }
-            if ui.button(l.open()).clicked() {
-                self.act(Action::Open)
-            }
+    };
+    if !exposure && !optics {
+        ui.horizontal(controls);
+    } else if stacked {
+        ui.horizontal(metadata);
+        ui.horizontal(controls);
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(metadata_width, 40.),
+                Layout::left_to_right(Align::Center),
+                metadata,
+            );
+            controls(ui);
         });
     }
-    fn show_stats(&self, ui: &mut Ui, l: Lang) {
-        let q = self.pool.queue.counts();
-        let p = |v| bench::percentile(self.times.iter().copied().collect(), v);
-        let fps = 1000. / p(0.5).max(0.1);
-        let rss = Host.process_rss_bytes().unwrap_or(0) as f64 / 1e6;
-        let grid = self.textures.bytes as f64 / 1e6;
-        let stats=format!("{fps:.0} fps    p95 {:.2} ms    RSS {rss:.1} MB    {} {grid:.1} MB    {} {}    {} {}    {} {}",p(0.95),l.grid(),l.active(),q.active,l.cancelled(),q.cancelled_before_decode,l.errors(),self.failed.len());
-        ui.monospace(format!("{stats}    FullRes {}/1", q.full_active));
-    }
+}
 
+impl App {
     pub fn side(&mut self, ctx: &Context) {
+        let pal = Palette::get(ctx);
         let l = self.lang();
         let mut go = None;
         let mut add = None;
@@ -241,18 +189,16 @@ impl App {
             } else {
                 184.
             })
-            .frame(
-                Frame::new()
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .fill(Color32::from_gray(29)),
-            )
+            .frame(Frame::new().inner_margin(Margin::ZERO).fill(pal.sidebar_bg))
             .show(ctx, |ui| {
                 let count = self.settings.roots.len();
                 TopBottomPanel::bottom("sources")
-                    .frame(Frame::new().inner_margin(Margin::symmetric(0, 6)))
+                    .exact_height(chrome::BAR_HEIGHT)
+                    .frame(chrome::bar_frame(pal))
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.button("+").on_hover_text(l.addroot()).clicked() && !self.auto {
+                            ui.spacing_mut().item_spacing.x = 1.;
+                            if icon(ui, Icon::Add, false, l.addroot()).clicked() && !self.auto {
                                 add = loupers_platform::pick()
                             }
                             let current = self
@@ -264,13 +210,15 @@ impl App {
                                 .max_by_key(|(_, p)| p.components().count())
                                 .map(|(i, _)| i);
                             if ui
-                                .add_enabled(current.is_some(), Button::new("−"))
-                                .on_hover_text(l.remove())
+                                .add_enabled_ui(current.is_some(), |ui| {
+                                    icon(ui, Icon::Remove, false, l.remove())
+                                })
+                                .inner
                                 .clicked()
                             {
                                 remove = current
                             }
-                            ui.menu_button("…", |ui| {
+                            chrome::menu(ui, Icon::More, l.path(), false, true, |ui| {
                                 ui.label(l.path());
                                 let input = ui.add(
                                     TextEdit::singleline(&mut self.lib.input)
@@ -282,69 +230,75 @@ impl App {
                                         && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter))
                                 {
                                     add = Some(PathBuf::from(self.lib.input.trim()));
-                                    ui.close_menu()
+                                    ui.memory_mut(|m| m.close_popup())
                                 }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.colored_label(
-                                    Color32::from_gray(165),
-                                    format!(
-                                        "{count} {}",
-                                        if count == 1 { l.source() } else { l.sources() }
-                                    ),
+                                let sources = format!(
+                                    "{count} {}",
+                                    if count == 1 { l.source() } else { l.sources() }
                                 );
+                                ui.add(
+                                    Label::new(RichText::new(&sources).color(pal.text_secondary))
+                                        .truncate(),
+                                )
+                                .on_hover_text(sources);
                             });
                         });
                     });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("LOUPERS").strong().size(14.));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("‹").on_hover_text(l.folders()).clicked() {
-                            self.sidebar = false
-                        }
-                    });
-                });
-                ui.add_space(8.);
-                ui.add(
-                    TextEdit::singleline(&mut self.lib.search)
-                        .desired_width(ui.available_width())
-                        .hint_text(l.search()),
-                );
-                if !self.lib.search.is_empty() {
-                    ScrollArea::vertical()
-                        .max_height(192.)
-                        .id_salt("results")
-                        .show(ui, |ui| {
-                            for path in self.lib.matches() {
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        path.file_name().unwrap().to_string_lossy(),
-                                    )
-                                    .on_hover_text(path.display().to_string())
-                                    .clicked()
-                                {
-                                    go = Some(path)
-                                }
-                            }
-                        });
-                }
-                ui.add_space(12.);
-                ui.label(RichText::new(l.library()).small().weak().strong());
-                ScrollArea::both()
-                    .id_salt("tree")
-                    .auto_shrink([false, false])
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        for p in &self.settings.roots {
-                            ui.add_space(4.);
-                            library::tree(
-                                ui,
-                                p,
-                                &self.settings.last,
-                                &mut self.lib.children,
-                                &mut go,
-                            );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("LOUPERS").strong().size(14.));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon(ui, Icon::Prev, false, l.folders()).clicked() {
+                                    self.sidebar = false
+                                }
+                            });
+                        });
+                        ui.add_space(8.);
+                        ui.add(
+                            TextEdit::singleline(&mut self.lib.search)
+                                .desired_width(ui.available_width())
+                                .hint_text(l.search()),
+                        );
+                        if !self.lib.search.is_empty() {
+                            ScrollArea::vertical()
+                                .max_height(192.)
+                                .id_salt("results")
+                                .show(ui, |ui| {
+                                    for path in self.lib.matches() {
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                path.file_name().unwrap().to_string_lossy(),
+                                            )
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            go = Some(path)
+                                        }
+                                    }
+                                });
                         }
+                        ui.add_space(12.);
+                        ui.label(RichText::new(l.library()).small().weak().strong());
+                        ScrollArea::both()
+                            .id_salt("tree")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for p in &self.settings.roots {
+                                    ui.add_space(4.);
+                                    library::tree(
+                                        ui,
+                                        p,
+                                        &self.settings.last,
+                                        &mut self.lib.children,
+                                        &mut go,
+                                    );
+                                }
+                            });
                     });
             });
         if self.auto {
@@ -391,12 +345,12 @@ impl App {
                     .position(|f| f.path == p || f.companions.contains(&p))
                 {
                     self.select(i, Modifiers::NONE);
-                    self.scroll_to = true
+                    self.scroll_to = Some(ScrollTo::Center)
                 }
             }
         }
     }
-    fn strip_columns(&self, ctx: &Context) -> usize {
+    pub fn strip_columns(&self, ctx: &Context) -> usize {
         let width = ctx.screen_rect().width();
         let n = match self.settings.columns {
             1..=3 => self.settings.columns,
@@ -410,69 +364,19 @@ impl App {
         }
     }
     pub fn viewer(&mut self, ctx: &Context) {
+        let pal = Palette::get(ctx);
         let l = self.lang();
         let available = ctx.available_rect().width();
         let n = self.strip_columns(ctx);
         let strip = if n == 3 { 340. } else { 246. };
-        let width = (available - strip).max(available * 0.53);
+        let width = (available - strip).clamp(available * 0.55, available * 0.68);
         SidePanel::right("studio")
             .resizable(false)
             .exact_width(width)
-            .frame(Frame::new().fill(Color32::from_gray(15)))
+            .frame(Frame::new().fill(pal.canvas_bg))
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_gray(29))
-                    .inner_margin(Margin::symmetric(12, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if !self.sidebar && ui.button(l.folders()).clicked() {
-                                self.sidebar = true
-                            }
-                            let path = self
-                                .selection
-                                .focus
-                                .map(|i| self.files[i].path.as_path())
-                                .unwrap_or(&self.settings.last);
-                            let crumbs = path
-                                .components()
-                                .filter_map(|c| match c {
-                                    std::path::Component::Normal(p) => Some(p.to_string_lossy()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>();
-                            let room = (ui.available_width() - 157.).max(40.);
-                            let mut label = crumbs.join("   ›   ");
-                            for j in 1..crumbs.len() {
-                                if ui
-                                    .painter()
-                                    .layout_no_wrap(
-                                        label.clone(),
-                                        FontId::proportional(13.),
-                                        Color32::WHITE,
-                                    )
-                                    .size()
-                                    .x
-                                    < room
-                                {
-                                    break;
-                                }
-                                label = format!("…   ›   {}", crumbs[j..].join("   ›   "));
-                            }
-                            ui.add_sized(
-                                [room, 20.],
-                                Label::new(RichText::new(label).size(13.))
-                                    .truncate()
-                                    .halign(Align::Min),
-                            )
-                            .on_hover_text(path.display().to_string());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                self.preferences(ui, l)
-                            });
-                        });
-                    });
                 if let Some(i) = self.selection.focus {
-                    if self.tiles().is_empty() {
+                    if self.mode() == ViewMode::Preview {
                         self.review.hover = None;
                         self.single(ui, i)
                     } else {
@@ -489,142 +393,42 @@ impl App {
                 }
             });
     }
-    pub fn preview(&mut self, ctx: &Context, i: usize) {
-        SidePanel::right("viewer")
-            .resizable(false)
-            .exact_width(ctx.available_rect().width() * 0.40)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("×").clicked() {
-                        self.selection = Selection::default();
-                        self.zoom = 1.
-                    }
-                    ui.strong(self.files[i].name());
-                });
-                self.single(ui, i)
-            });
-    }
-    fn single(&mut self, ui: &mut Ui, i: usize) {
+    pub(super) fn single(&mut self, ui: &mut Ui, i: usize) {
         let ctx = ui.ctx().clone();
+        let pal = Palette::get(&ctx);
         let l = self.lang();
         let p = &self.files[i];
         let id = self.ids[i];
         let video = p.video;
-        let info = &p.info;
-        let size = p.size;
         let loaded = self.textures.full(id).map(|(v, _)| v);
-        let scale = if self.zoom == 0. {
-            "1:1".to_owned()
-        } else if self.zoom == 1. {
-            l.fit_view().to_owned()
-        } else {
-            format!("{:.2}×", self.zoom)
-        };
         TopBottomPanel::bottom("readout")
-            .default_height(88.)
+            .default_height(62.)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_gray(28))
+                    .fill(pal.bar_bg)
                     .inner_margin(Margin::symmetric(14, 9)),
             )
             .show_inside(ui, |ui| {
-                let fields = info.exposure.split("  ").collect::<Vec<_>>();
-                let field = |k: usize| fields.get(k).copied().unwrap_or("");
-                let aperture = format!("{}    {}", field(1), field(3));
-                let shutter = format!("{}    {}", field(2), field(4));
-                let lens = format!("{}   {}", info.lens, field(0));
-                ui.horizontal(|ui| {
-                    let w = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        vec2((w * 0.32).min(206.), 40.),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.add(
-                                Label::new(RichText::new(aperture).strong().size(14.)).truncate(),
-                            );
-                            ui.add(Label::new(shutter).truncate());
-                        },
-                    );
-                    ui.separator();
-                    let wide = w > 620.;
-                    ui.allocate_ui_with_layout(
-                        vec2(
-                            (ui.available_width() - if wide { 245. } else { 0. }).max(55.),
-                            40.,
-                        ),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.add(
-                                Label::new(RichText::new(info.camera.trim()).strong().size(14.))
-                                    .truncate(),
-                            );
-                            ui.add(
-                                Label::new(RichText::new(&lens).color(Color32::from_gray(166)))
-                                    .truncate(),
-                            )
-                            .on_hover_text(&lens);
-                        },
-                    );
-                    if wide {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(234., 22.),
-                                Layout::left_to_right(Align::Center),
-                                |ui| marks(ui, p, &mut self.context_action),
-                            );
-                        });
-                    }
-                });
-                if ui.available_width() <= 620. {
-                    ui.horizontal(|ui| marks(ui, p, &mut self.context_action));
-                }
+                exif_bar(ui, p, &mut self.context_action);
                 if self.inspect {
-                    ui.label(&info.exposure);
                     if let Some(s) = loaded {
                         ui.weak(format!("{}    {:.0} × {:.0}", l.detail(), s.x, s.y));
                     }
-                    ui.weak(p.path.display().to_string());
+                    let path = p.path.display().to_string();
+                    ui.add(Label::new(RichText::new(&path).weak()).truncate())
+                        .on_hover_text(path);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let status = format!(
-                        "{:.1} MB   |   {}   |   {}",
-                        size as f64 / 1e6,
-                        info.resolution,
-                        info.date
-                    );
-                    ui.add_sized(
-                        [(ui.available_width() - 150.).max(30.), 18.],
-                        Label::new(
-                            RichText::new(&status)
-                                .color(Color32::from_gray(162))
-                                .size(12.),
-                        )
-                        .truncate()
-                        .halign(Align::Min),
-                    )
-                    .on_hover_text(&status);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.toggle_value(&mut self.inspect, "EXIF");
-                        if ui.button(format!("{scale}   Z")).clicked() {
-                            self.context_action = Some(Action::Zoom)
-                        }
-                        if self.textures.uploading() || self.pending.contains(&(id, FULL)) {
-                            ui.spinner();
-                        }
-                    });
-                });
             });
         let (r, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(r);
-        painter.rect_filled(r, 0., Color32::from_gray(12));
+        painter.rect_filled(r, 0., pal.canvas_bg);
         if video {
             painter.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 l.video(),
                 FontId::proportional(14.),
-                Color32::GRAY,
+                pal.text_secondary,
             );
             return;
         }
@@ -685,7 +489,7 @@ impl App {
                     map.min + (visible.min - dest.min) / dest.size() * map.size(),
                     visible.size() / dest.size() * map.size(),
                 );
-                painter.rect_stroke(part, 0., Stroke::new(1_f32, ACCENT), StrokeKind::Inside);
+                painter.rect_stroke(part, 0., Stroke::new(1_f32, pal.accent), StrokeKind::Inside);
                 let scrub = ui.interact(map, ui.id().with("zoom-map"), Sense::click_and_drag());
                 if let Some(pt) = scrub.interact_pointer_pos() {
                     self.pan = (map.center() - pt) / map.size() * dest.size()
@@ -694,66 +498,11 @@ impl App {
         }
     }
     pub fn grid(&mut self, ctx: &Context, offset: Option<f32>) -> bool {
+        let pal = Palette::get(ctx);
         let l = self.lang();
         CentralPanel::default()
-            .frame(Frame::new().fill(Color32::from_gray(18)).inner_margin(6))
+            .frame(Frame::new().fill(pal.grid_bg).inner_margin(6))
             .show(ctx, |ui| {
-                if self.settings.compact && self.bench.is_none() {
-                    TopBottomPanel::bottom("strip-controls")
-                        .default_height(87.)
-                        .frame(Frame::new().inner_margin(Margin::symmetric(4, 6)))
-                        .show_inside(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(4., 5.);
-                            ui.horizontal_wrapped(|ui| {
-                                for n in 1..=3 {
-                                    if ui
-                                        .selectable_label(
-                                            self.strip_columns(ctx) == n,
-                                            n.to_string(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.settings.columns = n;
-                                        self.scroll_to = true;
-                                        self.save()
-                                    }
-                                }
-                                if ui.button("G").on_hover_text(l.large()).clicked() {
-                                    self.act(Action::Grid)
-                                }
-                                ui.separator();
-                                self.filters(ui, l);
-                            });
-                            ui.horizontal_wrapped(|ui| self.tools(ui));
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                if !self.selection.ids.is_empty() {
-                                    ui.small(format!(
-                                        "{} {}",
-                                        self.selection.ids.len(),
-                                        l.selected()
-                                    ));
-                                }
-                                let size = self
-                                    .files
-                                    .iter()
-                                    .map(|p| p.size + p.companion_size)
-                                    .sum::<u64>() as f64
-                                    / 1e9;
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let count = if self.order.len() == self.files.len() {
-                                        self.files.len().to_string()
-                                    } else {
-                                        format!("{}/{}", self.order.len(), self.files.len())
-                                    };
-                                    ui.colored_label(
-                                        Color32::from_gray(165),
-                                        format!("{count} {}  ·  {size:.2} GB", l.photos()),
-                                    );
-                                });
-                            });
-                        });
-                }
                 if self.order.is_empty() {
                     self.plan(ctx, vec![], vec![]);
                     ui.centered_and_justified(|ui| {
@@ -765,27 +514,34 @@ impl App {
                     });
                     return true;
                 }
-                let max = ((ui.available_height() / 144.).ceil() as usize) + 4;
-                self.cols = (((ui.available_width() - 20.) / 146.).floor().max(1.) as usize)
-                    .min((64 / max).max(1));
-                if self.bench.is_some() {
-                    // A macOS window resize must not change row membership halfway through a replay.
-                    self.cols = 4;
-                } else if self.settings.compact {
-                    self.cols = self.strip_columns(ctx);
-                }
-                let row_h = if self.settings.compact && self.cols == 3 {
+
+                let strip = self.mode() != ViewMode::Grid;
+                self.cols = if self.bench.is_some() {
+                    4
+                } else if strip {
+                    self.strip_columns(ctx)
+                } else {
+                    ((ui.available_width() - 16.) / 162.).floor().max(1.) as usize
+                };
+                let row_h = if strip && self.cols == 3 {
                     124.
-                } else if self.settings.compact && self.cols == 1 {
+                } else if strip && self.cols == 1 {
                     194.
                 } else {
                     144.
                 };
+                // One partially visible row plus one prefetched row on either side.
+                let slots = self.cols * ((ui.available_height() / row_h).ceil() as usize + 3);
+                self.textures.reserve_grid(slots.min(self.order.len()));
                 let mut rows = vec![];
                 let mut groups = vec![];
                 let mut y = 0.;
                 let mut start = 0;
                 let mut target = None;
+                let height = ui.available_height();
+                let salt = (if strip { "strip" } else { "grid" }, &self.settings.last);
+                let request = self.scroll_to.take();
+                let focus = self.selection.focus.filter(|_| request.is_some());
                 while start < self.order.len() {
                     let mut end = self.order.len();
                     if self.filter.sort == Sort::Capture {
@@ -802,25 +558,36 @@ impl App {
                     }
                     for a in (start..end).step_by(self.cols) {
                         let b = (a + self.cols).min(end);
-                        if self.scroll_to
-                            && self
-                                .selection
-                                .focus
-                                .is_some_and(|id| self.order[a..b].contains(&id))
-                        {
-                            target = Some(y + row_h * 0.5 - ui.available_height() * 0.5)
+                        if focus.is_some_and(|id| self.order[a..b].contains(&id)) {
+                            target = match request {
+                                Some(ScrollTo::Center) => Some(y + (row_h - height) * 0.5),
+                                Some(ScrollTo::Reveal) => {
+                                    // ScrollArea::id_salt hashes its salt before make_persistent_id.
+                                    let id = ui.make_persistent_id(Id::new(salt));
+                                    let top = scroll_area::State::load(ctx, id)
+                                        .unwrap_or_default()
+                                        .offset
+                                        .y;
+                                    if y + row_h > top + height {
+                                        Some(y + row_h - height)
+                                    } else if y < top {
+                                        Some(y)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            }
                         }
                         rows.push((y, a, b));
                         y += row_h;
                     }
                     start = end
                 }
-                self.scroll_to = false;
-                let height = ui.available_height();
                 let mut area = ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .enable_scrolling(self.bench.is_none())
-                    .id_salt(&self.settings.last);
+                    .id_salt(salt);
                 let mut minimap = None;
                 if groups.len() > 1 {
                     let r = ui.available_rect_before_wrap();
@@ -857,7 +624,7 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 name,
                                 FontId::proportional(13.),
-                                ACCENT,
+                                pal.accent,
                             );
                         }
                     }
@@ -877,19 +644,19 @@ impl App {
                 });
                 if let Some(r) = minimap {
                     let painter = ui.painter();
-                    painter.rect_filled(r, 3., Color32::from_gray(45));
+                    painter.rect_filled(r, 3., pal.border);
                     for (top, _) in &groups {
                         let pt = r.min + vec2(0., *top / y * r.height());
                         painter.line_segment(
                             [pt, pt + vec2(r.width(), 0.)],
-                            Stroke::new(1_f32, Color32::GRAY),
+                            Stroke::new(1_f32, pal.text_secondary),
                         );
                     }
                     let thumb = Rect::from_min_size(
                         r.min + vec2(0., result.state.offset.y / y * r.height()),
                         vec2(r.width(), (height / y * r.height()).max(5.)),
                     );
-                    painter.rect_filled(thumb.intersect(r), 2., ACCENT);
+                    painter.rect_filled(thumb.intersect(r), 2., pal.accent);
                 }
                 #[cfg(test)]
                 {
@@ -900,35 +667,36 @@ impl App {
             .inner
     }
     fn cell(&mut self, ui: &mut Ui, i: usize, r: Rect) {
+        let pal = Palette::get(ui.ctx());
         let l = self.lang();
         let id = self.ids[i];
         let resp = ui.interact(r, ui.id().with(id), Sense::click());
         let p = &self.files[i];
         let paint = ui.painter_at(r);
         let bg = if self.selection.ids.contains(&i) {
-            Color32::from_rgb(35, 76, 124)
+            pal.card_selected
         } else if resp.hovered() {
-            Color32::from_gray(55)
+            pal.card_hover
         } else {
-            Color32::from_gray(31)
+            pal.card_bg
         };
         paint.rect_filled(r, 4., bg);
         if self.selection.focus == Some(i) {
-            paint.rect_stroke(r, 4., Stroke::new(1_f32, ACCENT), StrokeKind::Inside);
+            paint.rect_stroke(r, 4., Stroke::new(1_f32, pal.accent), StrokeKind::Inside);
         }
         let mut image = r.shrink(6.);
         image.max.y -= 36.;
         if let Some(t) = self.textures.get((id, THUMB)) {
             draw(&paint, image, t)
         } else {
-            paint.rect_filled(image.shrink(5.), 3., Color32::from_gray(38));
+            paint.rect_filled(image.shrink(5.), 3., pal.card_placeholder);
             if p.video {
                 paint.text(
                     image.center(),
                     Align2::CENTER_CENTER,
                     l.movie(),
                     FontId::proportional(12.),
-                    Color32::GRAY,
+                    pal.text_secondary,
                 );
             }
         }
@@ -947,28 +715,24 @@ impl App {
                 .map(|p| format!("+{}", ext(p).to_uppercase()))
                 .unwrap_or("RAW".into());
             let badge_rect = Rect::from_min_size(image.right_top() - vec2(42., 0.), vec2(42., 16.));
-            paint.rect_filled(badge_rect, 8., Color32::from_black_alpha(160));
+            paint.rect_filled(badge_rect, 8., pal.badge_bg);
             paint.text(
                 badge_rect.center(),
                 Align2::CENTER_CENTER,
                 badge,
                 FontId::proportional(10.),
-                Color32::WHITE,
+                pal.badge_fg,
             );
         }
+
         let rating = p.marks.rating.clamp(0, 5) as usize;
         if rating > 0 {
             for n in 0..5 {
-                paint.text(
-                    r.center_bottom() + vec2((n as f32 - 2.) * 12., -5.),
-                    Align2::CENTER_BOTTOM,
-                    "★",
-                    FontId::proportional(11.),
-                    if n < rating {
-                        Color32::GOLD
-                    } else {
-                        Color32::from_gray(89)
-                    },
+                icons::star(
+                    &paint,
+                    r.center_bottom() + vec2((n as f32 - 2.) * 12., -11.),
+                    5.5,
+                    if n < rating { pal.rating } else { pal.border },
                 );
             }
         }
@@ -987,10 +751,14 @@ impl App {
             Align2::CENTER_BOTTOM,
             name,
             FontId::proportional(11.),
-            Color32::LIGHT_GRAY,
+            if self.selection.ids.contains(&i) {
+                pal.text_on_selected
+            } else {
+                pal.text_primary
+            },
         );
         if p.rejected {
-            paint.rect_filled(r, 4., Color32::from_black_alpha(155));
+            paint.rect_filled(r, 4., pal.reject_scrim);
             paint.text(
                 r.center(),
                 Align2::CENTER_CENTER,
@@ -1002,7 +770,10 @@ impl App {
         if self.bench.is_some() {
             return;
         }
-        if resp.clicked() {
+        if resp.double_clicked() && self.mode() == ViewMode::Grid {
+            self.select(i, Modifiers::NONE);
+            self.act(Action::Grid);
+        } else if resp.clicked() {
             self.select(i, ui.input(|i| i.modifiers))
         }
         if resp.secondary_clicked() && !self.selection.ids.contains(&i) {

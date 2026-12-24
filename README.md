@@ -1,65 +1,139 @@
 # Loupers
 
-轻量桌面选片工具，默认使用 Rust、egui 和 wgpu。macOS 为首发平台。直接浏览文件夹，无需导入图库。当前里程碑是 [M2.1 三栏浏览与缩放](docs/M2.1-SPEC.md)。
+**English** | [简体中文](README.zh-CN.md)
 
-## 启动
+A lightweight, fast RAW photo culling and organization desktop app written in Rust (`egui` + `wgpu`) — built for direct folder and SD-card workflows with no import step or managed library.
 
-macOS 需要 Rust 和 Xcode Command Line Tools。LibRaw 0.22.0 源码及许可在 `crates/loupers-media/vendor`，由 cc 编译。首次构建会下载 Cargo.lock 中的依赖。
+> **Status (`v0.1.0`)**: macOS is the primary platform (tested on Apple Silicon; Intel Mac is unverified). Windows x64 and Linux ARM64 pass cross-compilation checks, with native runtime verification pending.
+
+## Features
+
+- **Multi-root folder browsing** — open local disks, external drives, or SD cards directly with no catalog database or import step
+- **Real-time monitoring & instant search** — live directory/sidecar updates (`FSEvents` on macOS) and cross-root filename/folder search
+- **Supported formats** — major camera RAWs via LibRaw (`RAF`, `NEF`, `ARW`, `CR2`, `CR3`, `DNG`, etc.) plus `JPEG`, `PNG`, `HEIC`/`HEIF`/`HIF`, `TIFF`, and `PSD` (videos open in your external player; exact decoding/metadata support varies by format and OS)
+- **RAW+companion deduplication** — pairs RAW + `JPG`/`HEIC`/`HIF` into one card (`+JPG` badge) and moves, copies, or renames paired files and sidecars together
+- **Preview & full-width Grid views** — adjustable 1–3 column strip + dominant preview pane, or full-width adaptive Grid (`G`; double-click any photo to return to Preview)
+- **Memory-conscious zoom** — smooth wheel/pinch zoom and `1:1` inspection (`Z`); by default, `1:1` uses the best available embedded preview before falling back to half-size RAW decoding (pass `--full-demosaic` for full-sensor inspection)
+- **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, and reversible Trash on macOS (`Cmd+Z`)
+- **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
+- **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus pre-flight collision-checked batch rename
+- **Native themes & bilingual UI** — Follow System / Dark / Light themes, built-in `English` & `简体中文`
+
+## Measured Performance (`v0.1.0`)
+
+Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifilm X-T3 SD card (`1,371` RAW+JPG pairs across two folders, ~57–59 MB `.RAF` each, `--read-only`):
+
+| Metric | Loupers (`v0.1.0`) |
+| --- | --- |
+| Release binary size | **7.8 MB** (7.4 MiB, single binary, system libs only) |
+| Thumbnail scrolling RSS (897 pairs) | **~156 MB** (0 slow frames `> 33.3 ms`) |
+| Zoom / `1:1` peak RSS (5 consecutive `.RAF`) | **~376 MB** (serialized on-demand `FullRes`) |
+| Idle CPU | **< 0.3%** |
+
+*Scrolling uses a fixed 4-column benchmark; zoom measurements use embedded 4416 × 2944 JPEG previews rather than full-sensor demosaic. Detailed milestone reports live in [`docs/`](docs/).*
+
+## Before Using Your Originals
+
+- Start with `--read-only` when trying a new folder or SD card.
+- **Batch Rename has no `Cmd+Z` undo** — review the preview table and back up originals first.
+- Enabling **Save rejects in XMP (-1)** overwrites any existing star rating on rejected photos (un-rejecting writes `0`); by default, rejects stay in memory only.
+- Moving a paired RAW to Trash moves its companion image and existing sidecars (`<stem>.xmp` / `<filename>.xmp`) together; undo history lasts for the current session only.
+
+## Keyboard & Mouse Shortcuts
+
+| Input | Action |
+| --- | --- |
+| `↑` `↓` `←` `→` | Navigate photos (reveal-on-edge scroll) |
+| `Cmd+A` / `Cmd+Click` / `Shift+Click` | Select all / toggle / range select |
+| `1`–`5` / `Cmd+0` | Set star rating (repeat key to clear) / clear rating |
+| `6`–`0` / `-` | Apply color label (Red..Purple; repeat to clear) / clear label |
+| `A` / `X` (`Del`) | Approve (Green) / toggle Reject |
+| `Opt+1`–`5` / `Opt+6`–`0` / `Opt+X` | Filter by rating / color label / rejected |
+| `C` / `G` / `Z` | Toggle sidebar / toggle Grid & Preview / toggle `1:1` & Fit zoom |
+| Wheel / Pinch / Drag / Double-click | Zoom / pan / toggle `1:1` (double-click in Grid opens Preview) |
+| `R` / `[` `]` / `K` / `Esc` | Fullscreen Review / prev & next group / keep focused & reject group / exit |
+| `Return` | Open selection in external editor |
+| `Cmd+Del` / `Cmd+Z` | Move paired bundle to Trash / undo last Trash *(macOS)* |
+
+*On Windows and Linux, use `Ctrl` and `Alt` in place of `Cmd` and `Opt` (Trash/undo is currently macOS-only).*
+
+## Build & Run
+
+### Requirements
+- Rust toolchain (`cargo` / `rustc`)
+- **macOS**: Xcode Command Line Tools (LibRaw `0.22.0` is vendored and compiled via `cc` — no `cmake` or `pkg-config` needed)
 
 ```sh
 cargo build --release --locked
-target/release/loupers
-# 指定一个或多个目录，以只读模式浏览
-target/release/loupers --read-only --folder "/path/to/photos" --folder-b "/path/to/other"
+./target/release/loupers
+
+# Open folder(s) safely in read-only mode
+./target/release/loupers --read-only --folder "/path/to/photos" --folder-b "/path/to/other"
 ```
 
-左下角 **+** 添加根目录，**…** 可粘贴路径。减号只移除侧栏记录。根目录、上次打开的目录、网格模式和编辑器保存在 macOS 的 `~/Library/Application Support/Loupers/settings.json`。侧栏搜索跨根目录查找文件和文件夹，「筛选」中的输入框可筛选当前目录。打开文件夹自动选中第一张。中栏底部 1、2、3 切换列数，默认三列，窄窗自动为两列。列数和网格模式会保存。
+Common flags:
+- `--read-only` — disables metadata write-back, Trash/undo, rename, and external open (`Copy to…` to a separate destination remains available)
+- `--workers N` — decode worker count for thumbnails/previews (default `4`; `FullRes` zoom decode is always serialized)
+- `--full-demosaic` — force full-sensor LibRaw demosaic on zoom (higher RAM and decode time)
+- OpenGL (`glow`) fallback build: `cargo build --release --locked -p loupers-ui --no-default-features --features backend-glow`
 
-默认四个解码线程，`--workers 2` 可降低并发。FullRes 细节解码始终串行。滚轮放大超过 1.35 倍且稳定约 120 毫秒后请求细节，Z 或双击直接切换到 1:1。RAW 优先使用长边至少 1920 像素的最大内嵌 JPEG，其次尝试同名 JPG，再回退到半尺寸 LibRaw。`--half-size` 兼容保留，`--full-demosaic` 强制使用全尺寸传感器解码，可能显著增加内存与等待时间。1:1 对应实际解码图像的像素，展开 EXIF 可查看细节图尺寸。视频可用外部应用打开。
-
-## 操作
-
-| 按键 | 功能 |
-|---|---|
-| 方向键、点击 | 移动选择，打开右侧预览 |
-| Cmd+点击、Shift+点击、Cmd+A | 切换选中、范围选择、全选筛选结果 |
-| 1–5、Cmd+0 | 设置星级、清星 |
-| 6、7、8、9、0、减号 | 红、黄、绿、蓝、紫、清除标签 |
-| A、X、退格、Delete | A 标绿，其余切换临时拒绝，切换文件夹时清空拒绝状态 |
-| Option+数字、Option+X | 切换相应星级、颜色或拒绝筛选 |
-| C、G、Z | 侧栏、紧凑与大网格切换、原尺寸与适配切换 |
-| 滚轮或捏合、拖动、双击 | 缩放、平移、切换原尺寸与适配 |
-| Return | 使用 Editor 菜单选定的应用打开所选文件 |
-| Cmd+退格或 Cmd+Delete、Cmd+Z | 移入系统回收站、撤销最近一批移动 |
-
-Windows/Linux 对应使用 Ctrl 和 Alt。可逆回收站、ImageIO 写回、应用发现和原生目录选择目前依赖 macOS。其他平台可输入目录路径并用系统默认程序打开文件。
-
-**写入行为**　RAW 优先使用同名 `<stem>.xmp`，其次使用 `<filename>.xmp`，写入时总是更新前者，并同步已有的后者。设置菜单可切换语言、Lightroom / Bridge 色标及持久拒绝（-1）。重复按星级或颜色键可清除。JPEG 和 PNG 更新内嵌 XMP，TIFF、HEIC 系列和 PSD 调用系统无损复制接口，不支持时显示错误。非 RAW 已有侧车时也更新该侧车。单文件以同目录临时文件校验并替换，多文件操作不具备跨文件的原子性。大批量写回会占用界面线程。
-
-**回收站**　配对 RAW、伴随图和现有两种命名的侧车会一起移动。右键菜单可批量处理当前目录中所有拒绝项，包括被筛选隐藏的项。撤销记录只在本次运行中保留，原位置已有同名文件时停止恢复。`--read-only` 禁用媒体写回、回收站、撤销及外部打开。自动基准始终只读。
-
-## 对比与连拍
-
-- 选中 2–4 张自动并排。点击选择焦点，鼠标指向单张时可直接评分或拒绝。默认同步缩放和平移，关闭同步后各自独立。按 Z 或双击检查 1:1，细节图按顺序解码。
-- R 进入全屏对比。也可用「查找连拍」扫描当前目录全部照片，默认阈值 75%，切换 50 / 65 / 75 / 90% 可重分组。用 [ 和 ] 换组，组内每页最多 4 张。Esc 退出。自动分组只供人工判断。
-- **K 保留焦点并拒绝本组其他全部照片，包括其他页**。手动对比的组就是进入时的选择。开启持久拒绝后会写入 -1，原星级被替换，取消拒绝写 0。只读时拒绝只在内存生效。
-
-## 导入与重命名
-
-中栏底部、网格工具栏或右键打开「复制到」。可选当前选择、已通过（绿色）或未拒绝，后两项针对整个目录。选择已存在的主目录，可另选备份目录。源目录和其子目录不能作为最终目的地。建议备份选用另一物理盘，软件只验证路径不同。默认保留原名，任一目标冲突时跳过整组。可改为自动追加统一后缀。目录可选年、月、日或合并日期、活动后缀和相机子目录。JPG/ 同时收纳伴随 HEIC/HIF 及对应文件名侧车。需要 EXIF 的选项遇到缺失字段会报错。
-
-复制支持 `--read-only`，只向用户指定的目标写入。进度按照片组计数，速度按读取量计算。取消保留已完成的组。每个目标文件独立原子发布，跨目录、跨盘无法保证断电时整组原子性。出错时检查提示中的路径。
-
-「重命名」仅在非只读模式可用。检查预览，悬停查看整组路径。可指定前缀、原名/拍摄时间/自定义名称、起始编号和位数。任何冲突都会阻止执行，包括目标为本批次中现有文件的交换命名。重命名没有 Cmd+Z 撤销，建议先备份。
-
-## 验证
+Verify locally:
 
 ```sh
+cargo fmt --all --check
 cargo test --workspace --locked
-cargo build --release --locked -p loupers-ui --no-default-features --features backend-glow
-./scripts/bench_m1.sh
-./scripts/bench_zoom.sh /Volumes/tfcard2/DCIM/102_FUJI
 ```
 
-详见 [M2.1 缩放和滚动实测](docs/M2.1-BENCHMARK.md)、[M2 基准和限制](docs/M2-BENCHMARK.md)、[M1 实卡基准和测试记录](docs/M1-BENCHMARK.md)。[M0 基准](docs/M0-BENCHMARK.md) 为早期原型数据。
+## Platform Status
 
+| Capability | macOS (Apple Silicon) | Windows / Linux |
+| --- | --- | --- |
+| Native folder picker | Supported | Manual path entry |
+| Reversible Trash & undo | Supported | Not implemented |
+| External editor discovery | Supported | System default open |
+| RAW XMP sidecar read/write | Supported | Implemented (unverified runtime) |
+| JPEG / PNG embedded XMP write | Supported (lossless) | Implemented (unverified runtime) |
+| HEIC / TIFF / PSD metadata write | Supported via `ImageIO` (lossless) | Not implemented |
+
+## Configuration & Custom EXIF Rules
+
+Settings path:
+- **macOS**: `~/Library/Application Support/Loupers/settings.json`
+- **Linux**: `~/.config/Loupers/settings.json`
+- **Windows**: `%APPDATA%\Loupers\settings.json`
+
+To customize camera or lens display names locally, place an `exif_rules.json` file next to `settings.json` using the schema in [`data/exif_rules.json`](data/exif_rules.json). User entries take precedence over built-in rules.
+
+## Architecture
+
+- **UI**: `egui` (`eframe` + `wgpu`, optional `glow`), vector-drawn icons, Follow System / Dark / Light themes
+- **Decoding**: Vendored **LibRaw 0.22.0**, `zune-jpeg` embedded high-res extraction, EXIF/DCT thumbnails, macOS `ImageIO`
+- **Metadata**: Lossless XMP writer (RAW sidecars + embedded JPEG/PNG/ImageIO) and protocol-level EXIF sanitizer with [`data/exif_rules.json`](data/exif_rules.json)
+- **FS Monitoring**: `notify` (`FSEvents` on macOS)
+
+<details>
+<summary>4-crate acyclic workspace layout</summary>
+
+- `crates/loupers-core` — pure domain logic (catalog, XMP, burst clustering, archive planner, EXIF rules)
+- `crates/loupers-media` — decode worker pool, RAM/disk caches, LibRaw wrapper, similarity extraction
+- `crates/loupers-platform` — OS services (picker, reversible Trash, ImageIO metadata, editor discovery, watcher)
+- `crates/loupers-ui` — `egui` shell, viewport renderer, themes, vector icons, and i18n
+
+</details>
+
+## Roadmap
+
+- Spacebar floating quick-zoom preview in Grid mode
+- macOS `.app` bundle & prebuilt releases
+- Native Windows & Linux runtime testing and OS integration
+
+## Contributing
+
+Issues, bug reports, and ideas are welcome.
+
+If a third-party lens, adapter, or camera body displays awkwardly, feel free to open a PR adding a rule to [`data/exif_rules.json`](data/exif_rules.json) — `cargo test --workspace --locked` automatically checks syntax and duplicates.
+
+## Acknowledgements
+
+- **[Imagin RAW](https://github.com/cristibaluta/Imagin-Raw)** by Cristian Baluta — the native macOS RAW browser that inspired Loupers' workflow, layout philosophy, and lightweight design goals.
+- **[LibRaw](https://www.libraw.org/)** (vendored `0.22.0`, licenses in `crates/loupers-media/vendor`), **[egui / eframe](https://github.com/emilk/egui)**, and **[wgpu](https://wgpu.rs/)**.
