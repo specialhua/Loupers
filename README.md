@@ -123,9 +123,12 @@ To customize camera or lens display names locally, place an `exif_rules.json` fi
 
 ## Roadmap
 
-- Spacebar floating quick-zoom preview in Grid mode
-- macOS `.app` bundle & prebuilt releases
-- Native Windows & Linux runtime testing and OS integration
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full product positioning, planned milestones, and explicit non-goals. Highlights:
+- **v0.2**: Grid `Space` floating quick-zoom preview, off-UI-thread batch XMP/rename, 40 MP+ `--full-demosaic` memory guardrails, GitHub Actions automated releases
+- **v0.3**: Windows / Linux runtime verification & native OS integration, Intel Mac verification
+- **v0.4**: Native macOS `AVFoundation` video playback & Metal HDR / EDR display verification
+
+*(Local macOS `.app` packaging is already available via `./scripts/bundle_macos.sh`.)*
 
 ## Contributing
 

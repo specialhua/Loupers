@@ -123,9 +123,12 @@ cargo test --workspace --locked
 
 ## 后续路线
 
-- 大网格模式下按 `Space` 悬浮大图快速缩放预览
-- macOS `.app` 应用打包与预编译发行版
-- Windows / Linux 目标系统运行验证与原生能力补齐
+完整的产品定位、版本规划与明确非目标请见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。核心方向：
+- **v0.2**：大网格 `Space` 悬浮大图快速缩放预览、大批量 XMP/重命名异步化、40 MP+ `--full-demosaic` 内存保护、GitHub Actions 自动构建与发布
+- **v0.3**：Windows / Linux 真机验证与原生系统能力补齐、Intel Mac 实测验证
+- **v0.4**：macOS 原生 `AVFoundation` 视频内嵌播放、Metal HDR / EDR 显示验证
+
+*（本地 macOS `.app` 打包现已可通过 `./scripts/bundle_macos.sh` 一键完成。）*
 
 ## 参与贡献
 
