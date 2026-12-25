@@ -4,7 +4,7 @@
 
 A lightweight, fast RAW photo culling and organization desktop app written in Rust (`egui` + `wgpu`) — built for direct folder and SD-card workflows with no import step or managed library.
 
-> **[Download v0.2.0](https://github.com/specialhua/Loupers/releases/tag/v0.2.0)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
+> **[Download v0.3.0](https://github.com/specialhua/Loupers/releases/tag/v0.3.0)**: macOS Apple Silicon (`arm64`) is the primary verified platform (Intel Mac is unverified). Windows x64 GNU and Linux ARM64 GNU cross-compiled release artifacts are built in CI via `cargo-zigbuild`, with native runtime verification still pending.
 
 ## Screenshots
 
@@ -171,8 +171,9 @@ To customize camera or lens display names locally, place an `exif_rules.json` fi
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full product positioning, planned milestones, and explicit non-goals. Highlights:
 - **v0.2.0**: Grid `Space` quick-zoom overlay, off-UI-thread batch XMP/rename, and GitHub Actions CI/release workflows are in place; 40 MP+ no-embedded-JPEG memory optimization remains open ([`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md))
-- **v0.3**: Windows / Linux runtime verification & native OS integration, Intel Mac verification
-- **v0.4**: Native macOS `AVFoundation` video playback & Metal HDR / EDR display verification
+- **v0.3.0** adds safer metadata writes, explicit full RAW decoding, incremental similarity scans and adjustable burst review.
+- **Later**: Windows / Linux runtime verification & native OS integration, Intel Mac verification
+- **Later**: Native macOS `AVFoundation` video playback & Metal HDR / EDR display verification
 
 *(Local macOS `.app` packaging is available via `./scripts/bundle_macos.sh`; tag pushes `v*` trigger `.github/workflows/release.yml` for macOS `arm64` plus cross-compiled unverified Windows x64 GNU / Linux ARM64 GNU artifacts.)*
 

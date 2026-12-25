@@ -38,7 +38,7 @@ On macOS, the sidebar shows volume names and source types. Offline folders can b
 
 ## Planned Milestones
 
-The seven phases below set the order of work. Release numbers remain open. The published v0.2.0 results and current benchmark checks remain unchanged.
+Phases 1–3 shipped in [v0.3.0](releases/v0.3.0.md). Release numbers for the remaining phases are open. The published v0.2.0 results and current benchmark checks remain unchanged.
 
 | Phase | Outcome | Acceptance check |
 |---|---|---|
