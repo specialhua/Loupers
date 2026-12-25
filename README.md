@@ -49,7 +49,7 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 - **Supported formats** — major camera RAWs via LibRaw (`RAF`, `NEF`, `ARW`, `CR2`, `CR3`, `DNG`, etc.) plus `JPEG`, `PNG`, `HEIC`/`HEIF`/`HIF`, `TIFF`, and `PSD` (videos open in your external player; exact decoding/metadata support varies by format and OS)
 - **RAW+companion deduplication** — pairs RAW + `JPG`/`HEIC`/`HIF` into one card (`+JPG` badge) and moves, copies, or renames paired files and sidecars together
 - **Preview & full-width Grid views** — adjustable 1–3 column strip + dominant preview pane, or full-width adaptive Grid (`G`; `Space` quick-look zoom overlay; double-click any photo to return to Preview)
-- **Memory-conscious zoom** — smooth wheel/pinch zoom and `1:1` inspection (`Z`); by default, `1:1` uses the best available embedded preview before falling back to half-size RAW decoding (pass `--full-demosaic` for full-sensor inspection; see [`docs/M3.3-MEMORY.md`](docs/M3.3-MEMORY.md) for current 40 MP+ memory bounds)
+- **RAW inspection** — Preview, Grid quick look, Compare and Review prefer a suitable embedded JPEG, then a matched JPEG, then a half-size RAW within budget. The overlay shows the active source and decoded dimensions. `Z` inspects that source at `1:1`. If the budget is exceeded, the current preview stays visible when available.
 - **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, off-UI-thread batch XMP write-back with progress/cancel, and reversible Trash on macOS (`Cmd+Z`)
 - **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
 - **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus background pre-flight collision-checked batch rename with reverse-order rollback on cancel/failure
@@ -74,6 +74,7 @@ Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifi
 - **Batch Rename has no `Cmd+Z` undo** — review the preview table and back up originals first.
 - Enabling **Save rejects in XMP (-1)** overwrites any existing star rating on rejected photos (un-rejecting writes `0`); by default, rejects stay in memory only.
 - Moving a paired RAW to Trash moves its companion image and existing sidecars (`<stem>.xmp` / `<filename>.xmp`) together; undo history lasts for the current session only.
+- **Pixels and file attributes** — JPEG previews are for display only. Ratings and labels still go to the RAW’s `<stem>.xmp` and any existing `<filename>.xmp`. RAW bytes stay untouched and rendered images receive lossless metadata updates only. Replacement is atomic per file. Multiple hard links block replacement. On macOS, existing targets’ extended attributes and ACLs are copied and checked before replacement. A failed check stops the write. The two sidecars commit separately, and a failed second replacement reports a partial save.
 
 ## Keyboard & Mouse Shortcuts
 
@@ -86,6 +87,7 @@ Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifi
 | `A` / `X` (`Del`) | Approve (Green) / toggle Reject |
 | `Opt+1`–`5` / `Opt+6`–`0` / `Opt+X` | Filter by rating / color label / rejected |
 | `C` / `G` / `Z` | Toggle sidebar / toggle Grid & Preview / toggle `1:1` & Fit zoom |
+| `F` | Estimate memory for the active RAW and confirm full-sensor decoding. Press `Esc` to cancel. Switching photos or returning to Fit restores the default policy. |
 | `Space` | Quick-look zoom overlay in Grid (`←` `→` step, `Z`/double-click `1:1`, `Space`/`Esc` close) |
 | Wheel / Pinch / Drag / Double-click | Zoom / pan / toggle `1:1` (double-click in Grid opens Preview) |
 | `R` / `[` `]` / `K` / `Esc` | Fullscreen Review / prev & next group / keep focused & reject group / exit |
@@ -111,7 +113,7 @@ cargo build --release --locked
 Common flags:
 - `--read-only` — disables metadata write-back, Trash/undo, rename, and external open (`Copy to…` to a separate destination remains available)
 - `--workers N` — decode worker count for thumbnails/previews (default `4`; `FullRes` zoom decode is always serialized)
-- `--full-demosaic` — force full-sensor LibRaw demosaic on zoom (higher RAM and decode time)
+- `--full-demosaic` — requires `--bench-zoom`. Runs noninteractive full-sensor RAW benchmarks without fallback.
 - OpenGL (`glow`) fallback build: `cargo build --release --locked -p loupers-ui --no-default-features --features backend-glow`
 
 Verify locally:

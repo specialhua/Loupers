@@ -60,6 +60,13 @@ impl Review {
             },
         )
     }
+    pub fn inspect_sensor(&mut self, i: usize) {
+        let mut c = self.camera(i);
+        if !zoom::wants_detail(c.scale) {
+            c.scale = 0.;
+            self.set(i, c)
+        }
+    }
     pub fn scale(&self, i: usize) -> f32 {
         self.camera(i).scale
     }
@@ -430,6 +437,7 @@ impl App {
                 clip.image(t.id(), dest, views::uv(), Color32::WHITE);
             }
         }
+        self.source_badge(ui, frame, i);
         let text = |pt, align, s: String, col| {
             paint.text(pt, align, s, FontId::proportional(12.), col);
         };

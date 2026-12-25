@@ -13,6 +13,8 @@ fn main() {
         let count = paths.len() * 4;
         for (id, p) in paths.iter().cycle().take(count).enumerate() {
             pool.queue.submit(Job {
+                companion: None,
+                confirmed_bytes: None,
                 generation: 0,
                 id: id as u64,
                 path: p.clone(),

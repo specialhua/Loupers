@@ -62,6 +62,9 @@ pub struct Job {
     pub id: PhotoId,
     pub path: PathBuf,
     pub tier: DecodeTier,
+    pub companion: Option<PathBuf>,
+    /// Only valid for an explicitly confirmed FullRes request.
+    pub confirmed_bytes: Option<u64>,
 }
 #[derive(Default, Copy, Clone, Debug)]
 pub struct Counts {
@@ -210,6 +213,8 @@ fn ordering_and_cancel() {
     let q = Scheduler::default();
     for priority in [Priority::Visible, Priority::Prefetch, Priority::Preview] {
         q.submit(Job {
+            companion: None,
+            confirmed_bytes: None,
             priority,
             generation: 0,
             id: 0,
@@ -233,6 +238,8 @@ fn ordering_and_cancel() {
 fn finished_before_switch_never_uploads_after_switch() {
     let q = Scheduler::default();
     q.submit(Job {
+        companion: None,
+        confirmed_bytes: None,
         priority: Priority::Visible,
         generation: 0,
         id: 1,
@@ -283,6 +290,8 @@ fn viewport_overlap() {
     let q = Scheduler::default();
     for id in 0..6 {
         q.submit(Job {
+            companion: None,
+            confirmed_bytes: None,
             generation: 0,
             id,
             tier: DecodeTier::Thumb256,
@@ -306,6 +315,8 @@ fn viewport_overlap() {
 fn preview_concurrency_bounded_and_paused_during_full_res() {
     let q = Scheduler::default();
     let job = |id, tier, priority| Job {
+        companion: None,
+        confirmed_bytes: None,
         generation: 0,
         id,
         tier,

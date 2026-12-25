@@ -33,3 +33,14 @@ extern "C" int loupers_raw_copy_rgb(libraw_data_t *raw, void *dst, int stride) n
         return LIBRAW_UNSPECIFIED_ERROR;
     }
 }
+
+extern "C" void loupers_raw_sizes(libraw_data_t *raw, unsigned *dims, unsigned limit_mb) noexcept {
+    const auto &s = raw->sizes;
+    dims[0] = s.raw_width;
+    dims[1] = s.raw_height;
+    dims[2] = s.width;
+    dims[3] = s.height;
+    // Non-mosaic data may be unpacked as multi-channel samples.
+    dims[4] = raw->idata.filters ? 2 : 8;
+    raw->rawparams.max_raw_memory_mb = limit_mb;
+}

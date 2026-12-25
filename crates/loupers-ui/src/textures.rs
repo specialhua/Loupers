@@ -14,23 +14,25 @@ pub enum StartFull {
     ExceedsSingleLimit(usize),
 }
 struct Upload {
+    source: Source,
     id: PhotoId,
     img: DecodedImage,
     y: usize,
     tiles: Vec<(Rect, TextureHandle)>,
 }
 struct FullEntry {
+    source: Source,
     size: Vec2,
     bytes: usize,
     tiles: Vec<(Rect, TextureHandle)>,
 }
 pub struct Textures {
     upload: Option<Upload>,
-    items: LruCache<Key, TextureHandle>,
+    items: LruCache<Key, (TextureHandle, Source)>,
     thumb_budget: usize,
     pub bytes: usize,
     pub peak: usize,
-    previews: LruCache<Key, TextureHandle>,
+    previews: LruCache<Key, (TextureHandle, Source)>,
     preview_bytes: usize,
     full: LruCache<PhotoId, FullEntry>,
     full_bytes: usize,
@@ -65,10 +67,10 @@ impl Textures {
             let oversized: Vec<_> = self
                 .items
                 .iter()
-                .filter_map(|(&key, t)| (t.byte_size() > budget).then_some(key))
+                .filter_map(|(&key, t)| (t.0.byte_size() > budget).then_some(key))
                 .collect();
             for key in oversized {
-                self.bytes -= self.items.pop(&key).unwrap().byte_size();
+                self.bytes -= self.items.pop(&key).unwrap().0.byte_size();
             }
         }
         self.thumb_budget = budget;
@@ -86,7 +88,28 @@ impl Textures {
         } else {
             self.previews.get(&k)
         }
-        .cloned()
+        .map(|v| v.0.clone())
+    }
+    pub fn displayed(&self, id: PhotoId) -> Option<(Source, Vec2)> {
+        if let Some(entry) = self.full.peek(&id) {
+            return Some((entry.source, entry.size));
+        }
+        self.previews
+            .peek(&(id, PREVIEW))
+            .or_else(|| self.items.peek(&(id, THUMB)))
+            .map(|(t, s)| (*s, t.size_vec2()))
+    }
+    pub fn discard_sensor(&mut self, id: PhotoId) {
+        if self.upload.as_ref().is_some_and(|u| u.id == id) {
+            self.upload = None;
+        }
+        if self
+            .full
+            .peek(&id)
+            .is_some_and(|e| e.source == Source::Sensor)
+        {
+            self.full_bytes -= self.full.pop(&id).unwrap().bytes;
+        }
     }
     pub fn release_full(&mut self, ids: &[PhotoId]) {
         if self.upload.as_ref().is_some_and(|u| !ids.contains(&u.id)) {
@@ -133,11 +156,21 @@ impl Textures {
         }
         evicted
     }
+    #[cfg(test)]
     pub fn start_full(
         &mut self,
         id: PhotoId,
         img: DecodedImage,
         protected: Option<PhotoId>,
+    ) -> StartFull {
+        self.start_detail(id, img, protected, Source::Rendered)
+    }
+    pub fn start_detail(
+        &mut self,
+        id: PhotoId,
+        img: DecodedImage,
+        protected: Option<PhotoId>,
+        source: Source,
     ) -> StartFull {
         let incoming = (img.width as usize)
             .saturating_mul(img.height as usize)
@@ -157,8 +190,11 @@ impl Textures {
                 }
             }
         }
-        if let Some(old) = self.full.pop(&id) {
-            self.full_bytes = self.full_bytes.saturating_sub(old.bytes);
+        // Keep existing detail visible during a replacement upload when it fits.
+        if self.full_bytes.saturating_add(incoming) > FULL_CAP {
+            if let Some(old) = self.full.pop(&id) {
+                self.full_bytes -= old.bytes;
+            }
         }
         let evicted = if projected.saturating_add(incoming) > FULL_CAP {
             let keep = protected.filter(|&p| p != id);
@@ -167,6 +203,7 @@ impl Textures {
             Vec::new()
         };
         self.upload = Some(Upload {
+            source,
             id,
             img,
             y: 0,
@@ -223,6 +260,7 @@ impl Textures {
             if let Some(old) = self.full.put(
                 pending.id,
                 FullEntry {
+                    source: pending.source,
                     size: vec2(w as f32, h as f32),
                     bytes,
                     tiles: pending.tiles,
@@ -234,7 +272,18 @@ impl Textures {
             self.full_peak_bytes = self.full_peak_bytes.max(self.full_bytes);
         }
     }
+    #[cfg(test)]
     pub fn put(&mut self, ctx: &Context, k: Key, size: [usize; 2], b: &[u8]) {
+        self.put_source(ctx, k, size, b, Source::Rendered)
+    }
+    pub fn put_source(
+        &mut self,
+        ctx: &Context,
+        k: Key,
+        size: [usize; 2],
+        b: &[u8],
+        source: Source,
+    ) {
         if self.has(k) {
             return;
         }
@@ -274,11 +323,11 @@ impl Textures {
             return;
         }
         while *used + b.len() > limit {
-            *used -= cache.pop_lru().unwrap().1.byte_size()
+            *used -= cache.pop_lru().unwrap().1 .0.byte_size()
         }
         let t = upload(size, b);
         *used += t.byte_size();
-        cache.put(k, t);
+        cache.put(k, (t, source));
         self.peak = self.peak.max(self.bytes);
     }
     pub fn clear(&mut self) {

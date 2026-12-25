@@ -15,6 +15,8 @@ fn real_raw_pool() {
     let pool = Pool::new(4, || {});
     for id in 0..40 {
         pool.queue.submit(Job {
+            companion: None,
+            confirmed_bytes: None,
             priority: Priority::Visible,
             generation: 0,
             id,
@@ -34,7 +36,7 @@ fn real_raw_pool() {
         if j.id % 5 == 0 {
             assert!(result.is_err())
         } else {
-            let b = result.unwrap();
+            let b = result.unwrap().image;
             assert_eq!((b.width, b.height, b.rgba8.len()), (128, 96, 128 * 96 * 4));
             assert!(b.rgba8.chunks_exact(4).any(|v| v[0] > 20));
         }
@@ -44,13 +46,15 @@ fn real_raw_pool() {
     assert_eq!(counts.full_started, 40);
     let explicit = Pool::with_platform(2, || {}, None, true);
     explicit.queue.submit(Job {
+        companion: None,
+        confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,
         id: 1,
         path: p.clone(),
         tier: DecodeTier::FullRes,
     });
-    let img = explicit.rx.recv().unwrap().1.unwrap();
+    let img = explicit.rx.recv().unwrap().1.unwrap().image;
     assert_eq!((img.width, img.height), (256, 192));
     fs::remove_dir_all(root).unwrap()
 }
@@ -145,4 +149,16 @@ fn invalid_preview_falls_back_to_raw() {
     let img = Decoder.decode_thumbnail(&path, 128).unwrap();
     assert_eq!((img.width, img.height), (128, 96));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn png_and_tiff_fallback_check_working_size_before_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image::GrayImage::new(4096, 2049);
+    for format in ["png", "tiff"] {
+        let file = dir.path().join(format!("large.{format}"));
+        image.save(&file).unwrap();
+        let error = Decoder.decode_thumbnail(&file, 256).unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+    }
 }

@@ -6,6 +6,7 @@ use std::{
 type Handle = *mut c_void;
 const MAX_RGBA_BYTES: u64 = 1 << 30;
 extern "C" {
+    fn loupers_raw_sizes(p: Handle, dims: *mut u32, limit_mb: u32);
     fn loupers_raw_config(p: Handle, half: c_int);
     fn loupers_raw_format(
         p: Handle,
@@ -22,6 +23,59 @@ extern "C" {
     fn libraw_open_file(p: Handle, path: *const c_char) -> c_int;
     fn libraw_unpack(p: Handle) -> c_int;
     fn libraw_dcraw_process(p: Handle) -> c_int;
+}
+
+// Buffer limits, excluding UI, allocator and GPU overhead. Keep room for
+// a 40.8 MP mosaic at half size and a 100 MP mosaic in explicit mode.
+fn budget(half: bool) -> u64 {
+    if half {
+        224_000_000
+    } else {
+        1_500_000_000
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Estimate {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+fn estimate([rw, rh, w, h, bpp]: [u32; 5], half: bool) -> Result<Estimate, String> {
+    if [rw, rh, w, h].iter().any(|&n| n == 0 || n > 32768) {
+        return Err("Unsafe RAW dimensions".into());
+    }
+    let sensor = u64::from(rw) * u64::from(rh) * u64::from(bpp);
+    let divisor = if half { 2 } else { 1 };
+    let pixels = u64::from(w.div_ceil(divisor)) * u64::from(h.div_ceil(divisor));
+    let bytes = sensor + pixels * (8 + 4);
+    if bytes > budget(half) || pixels * 4 > 512 << 20 {
+        return Err(format!(
+            "RAW {}×{} needs ~{} MB, buffer limit {} MB",
+            rw,
+            rh,
+            bytes.div_ceil(1_000_000),
+            budget(half) / 1_000_000
+        ));
+    }
+    Ok(Estimate {
+        width: rw,
+        height: rh,
+        bytes,
+    })
+}
+pub fn full_estimate(path: &Path) -> Result<Estimate, String> {
+    Raw::new()?.open(path, false)
+}
+#[test]
+fn raw_buffer_limits() {
+    let dims = [8000, 5100, 8000, 5100, 2];
+    assert_eq!(estimate(dims, true).unwrap().bytes, 204_000_000);
+    assert_eq!(estimate(dims, false).unwrap().bytes, 571_200_000);
+    assert!(estimate([10000, 6100, 10000, 6100, 2], true).is_err());
+    assert!(estimate([10000, 10000, 10000, 10000, 2], false).is_ok());
+    assert!(estimate([32768; 5], false).is_err());
+    assert!(estimate([0; 5], true).is_err());
 }
 pub struct Raw(Handle);
 impl Drop for Raw {
@@ -84,10 +138,24 @@ fn downsample_rgb_to_rgba(rgb: &[u8], w: usize, h: usize, max_dim: u32) -> Decod
     }
 }
 impl Raw {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, String> {
         let p = unsafe { libraw_init(0) };
-        assert!(!p.is_null());
-        Self(p)
+        if p.is_null() {
+            return Err("LibRaw allocation failed".into());
+        }
+        Ok(Self(p))
+    }
+    fn open(&self, path: &Path, half: bool) -> Result<Estimate, String> {
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        let mut dims = [0; 5];
+        unsafe {
+            let rc = libraw_open_file(self.0, name.as_ptr());
+            if rc != 0 {
+                return Err(format!("LibRaw open error {rc}"));
+            }
+            loupers_raw_sizes(self.0, dims.as_mut_ptr(), (budget(half) >> 20) as u32);
+        }
+        estimate(dims, half)
     }
     /// Decode directly into a single RGBA buffer without allocating a LibRaw
     /// `mem_image` or intermediate `RgbImage`. When `max_dim` requires
@@ -99,11 +167,15 @@ impl Raw {
         path: &Path,
         half: bool,
         max_dim: Option<u32>,
+        confirmed: Option<u64>,
     ) -> Result<DecodedImage, String> {
         if max_dim == Some(0) {
             return Err("zero dimension".into());
         }
-        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        let estimate = self.open(path, half)?;
+        if !half && confirmed.is_none_or(|limit| estimate.bytes > limit) {
+            return Err("RAW estimate changed; confirm again".into());
+        }
         unsafe {
             let p = self.0;
             let check = |n| {
@@ -114,7 +186,6 @@ impl Raw {
                 }
             };
             let copied = (|| -> Result<(u32, u32, Vec<u8>, bool), String> {
-                check(libraw_open_file(p, name.as_ptr()))?;
                 loupers_raw_config(p, half as c_int);
                 check(libraw_unpack(p))?;
                 libraw_recycle_datastream(p);
@@ -133,7 +204,9 @@ impl Raw {
                 let total = stride
                     .checked_mul(h_u32 as u64)
                     .ok_or_else(|| "invalid RGB bitmap".to_string())?;
-                if total > MAX_RGBA_BYTES || stride > c_int::MAX as u64 {
+                if total > MAX_RGBA_BYTES.min(budget(half)).min(512 << 20)
+                    || stride > c_int::MAX as u64
+                {
                     return Err("bitmap exceeds safety limit".into());
                 }
                 let mut buf = vec![0u8; total as usize];

@@ -578,6 +578,7 @@ impl App {
             .map(|v| v.0)
             .or_else(|| preview.as_ref().map(TextureHandle::size_vec2))
         else {
+            self.source_badge(ui, r, i);
             return;
         };
         let base = fit(r, s);
@@ -627,10 +628,12 @@ impl App {
         } else {
             &mut self.pan
         };
-        *pan_val += response.drag_delta();
-        let limit = ((base.size() * z - r.size()) * 0.5).max(Vec2::ZERO);
+        // Normalized image coordinates keep the same point centered across source changes.
+        let size = base.size() * z;
+        *pan_val += response.drag_delta() / size;
+        let limit = ((size - r.size()) * 0.5).max(Vec2::ZERO) / size;
         *pan_val = pan_val.clamp(-limit, limit);
-        let dest = Rect::from_center_size(r.center() + *pan_val, base.size() * z);
+        let dest = Rect::from_center_size(r.center() + *pan_val * size, size);
         if let Some((_, tiles)) = full {
             for (part, tex) in tiles {
                 let tile = Rect::from_min_size(
@@ -664,7 +667,7 @@ impl App {
                     Sense::click_and_drag(),
                 );
                 if let Some(pt) = scrub.interact_pointer_pos() {
-                    let next_pan = (map.center() - pt) / map.size() * dest.size();
+                    let next_pan = (map.center() - pt) / map.size();
                     if quick {
                         self.quick.pan = next_pan;
                     } else {
@@ -673,6 +676,7 @@ impl App {
                 }
             }
         }
+        self.source_badge(ui, r, i);
     }
     pub fn quick_look(&mut self, ctx: &Context, viewport: Rect) {
         let Some(i) = self.quick.photo else {

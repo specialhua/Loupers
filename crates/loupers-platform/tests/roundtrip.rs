@@ -50,7 +50,14 @@ fn native_images() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
+        attribute_fixture(&dst);
         run(&dst);
+        verify_attributes(&dst);
+        let alias = dst.with_extension(format!("{format}.link"));
+        fs::hard_link(&dst, &alias).unwrap();
+        let before = fs::read(&dst).unwrap();
+        assert!(xmp::write(&dst, &Marks::default(), &Host).is_err());
+        assert_eq!(before, fs::read(&dst).unwrap());
     }
 }
 #[test]
@@ -199,4 +206,60 @@ fn hdr_gain_map_and_profile() {
     run(&img);
     let after = Command::new(&tool).arg(&img).output().unwrap();
     assert!(after.status.success() && before.stdout == after.stdout);
+}
+
+fn attribute_fixture(path: &Path) {
+    for (tool, args) in [
+        ("xattr", vec!["-w", "org.loupers.test", "unchanged"]),
+        ("chmod", vec!["+a", "everyone allow read"]),
+    ] {
+        assert!(std::process::Command::new(tool)
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+fn verify_attributes(path: &Path) {
+    let read = |tool: &str, args: &[&str]| {
+        String::from_utf8(
+            std::process::Command::new(tool)
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        read("xattr", &["-p", "org.loupers.test"]).trim(),
+        "unchanged"
+    );
+    assert!(read("ls", &["-le"]).contains("everyone allow read"));
+}
+
+#[test]
+fn both_sidecars_keep_attributes_and_refuse_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("a.dng");
+    fs::write(&raw, b"sensor").unwrap();
+    let [primary, secondary] = sidecars(&raw);
+    xmp::write(&raw, &Marks::default(), &Host).unwrap();
+    fs::copy(&primary, &secondary).unwrap();
+    for p in [&primary, &secondary] {
+        attribute_fixture(p);
+    }
+    xmp::write(&raw, &marks(), &Host).unwrap();
+    for p in [&primary, &secondary] {
+        verify_attributes(p);
+        let link = dir.path().join("alias");
+        fs::hard_link(p, &link).unwrap();
+        let before = [&primary, &secondary].map(|p| fs::read(p).unwrap());
+        assert!(xmp::write(&raw, &Marks::default(), &Host).is_err());
+        assert_eq!(before, [&primary, &secondary].map(|p| fs::read(p).unwrap()));
+        fs::remove_file(link).unwrap();
+    }
+    assert_eq!(fs::read(raw).unwrap(), b"sensor");
 }

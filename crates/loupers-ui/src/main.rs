@@ -71,12 +71,13 @@ fn ready(ctx: &Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(1))
 }
 
+mod sensor;
 mod textures;
 mod zoom;
 use eframe::egui::*;
 use loupers_core::*;
-use loupers_media::{cache::Ram, Pool};
-use loupers_platform::Host;
+use loupers_media::{cache::Ram, Pool, Source};
+use loupers_platform::{pingfang, Host};
 use std::{
     collections::{HashSet, VecDeque},
     path::PathBuf,
@@ -102,37 +103,6 @@ fn studio_fonts() -> FontDefinitions {
     fonts
 }
 
-fn pingfang() -> Option<&'static [u8]> {
-    // Keep one backing allocation. epaint can borrow static slices without cloning the TTC.
-    static DATA: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    DATA.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
-            return None;
-        }
-        if let Ok(b) = fs::read("/System/Library/Fonts/PingFang.ttc") {
-            return Some(b);
-        }
-        // Newer macOS installs use versioned MobileAsset folders with hashed names.
-        for dir in fs::read_dir("/System/Library/AssetsV2").ok()?.flatten() {
-            if !dir
-                .file_name()
-                .to_string_lossy()
-                .starts_with("com_apple_MobileAsset_Font")
-            {
-                continue;
-            }
-            if let Ok(assets) = fs::read_dir(dir.path()) {
-                for asset in assets.flatten() {
-                    if let Ok(b) = fs::read(asset.path().join("AssetData/PingFang.ttc")) {
-                        return Some(b);
-                    }
-                }
-            }
-        }
-        None
-    })
-    .as_deref()
-}
 fn add_cjk(fonts: &mut FontDefinitions) -> bool {
     if let Some(bytes) = pingfang() {
         // Positive shifts down. Calibrated against the rendered SFNS and Hack glyph bounds.
@@ -263,6 +233,10 @@ fn main() -> eframe::Result {
             ),
         }
     }
+    if demosaic && !zoom_test {
+        eprintln!("--full-demosaic requires --bench-zoom");
+        std::process::exit(2);
+    }
     let mut settings = if auto {
         Settings::default()
     } else {
@@ -381,6 +355,7 @@ mod views;
 use i18n::*;
 const FULL: DecodeTier = DecodeTier::FullRes;
 struct App {
+    sensor: sensor::Inspection,
     zoom_run: Option<zoom::ZoomRun>,
     debounce: zoom::Debounce,
     sheet: sheet::Sheet,
@@ -452,6 +427,7 @@ impl App {
         );
         let start = settings.last.clone();
         let mut app = App {
+            sensor: Default::default(),
             zoom_run: None,
             debounce: Default::default(),
             sheet: Default::default(),
@@ -690,6 +666,11 @@ impl App {
                 if p.size == old.size
                     && p.modified == old.modified
                     && p.companions == old.companions
+                    && p.companion_size == old.companion_size
+                    && !p
+                        .companions
+                        .iter()
+                        .any(|c| c.file_name().is_some_and(|n| changed_names.contains(n)))
                     && !path_changed
                 {
                     reuse = Some(self.ids[j])
@@ -950,8 +931,9 @@ impl App {
     }
     fn request(&mut self, ctx: &Context, i: usize, tier: DecodeTier, priority: Priority) {
         let k = (self.ids[i], tier);
+        let confirmed_bytes = self.sensor.limit(k);
         if self.files[i].video
-            || self.textures.has(k)
+            || (self.textures.has(k) && (confirmed_bytes.is_none() || self.sensor_loaded(k.0)))
             || self.failed.contains(&k)
             || !self.pending.insert(k)
         {
@@ -960,13 +942,25 @@ impl App {
         if tier == THUMB {
             if let Some(data) = self.ram.get(&k.0.to_string()) {
                 let w = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-                let h = (data.len() - 4) / 4 / w;
-                self.textures.put(ctx, k, [w, h], &data[4..]);
+                let h = (data.len() - 5) / 4 / w;
+                let source = match data[4] {
+                    1 => Source::Embedded,
+                    2 => Source::Companion,
+                    3 => Source::Half,
+                    _ => Source::Rendered,
+                };
+                self.textures.put_source(ctx, k, [w, h], &data[5..], source);
                 self.pending.remove(&k);
                 return;
             }
         }
         self.pool.queue.submit(Job {
+            confirmed_bytes,
+            companion: self.files[i]
+                .companions
+                .iter()
+                .find(|p| matches!(catalog::ext(p).as_str(), "jpg" | "jpeg"))
+                .cloned(),
             priority,
             generation: self.pool.queue.generation(),
             id: k.0,
@@ -977,6 +971,12 @@ impl App {
     fn active_tile(&self, tiles: &[usize]) -> Option<usize> {
         if tiles.is_empty() {
             return self.quick.photo.or(self.selection.focus);
+        }
+        // Moving to the confirmation dialog must not retarget a hovered RAW.
+        if let Some(id) = self.sensor.pinned(self.selection.focus) {
+            if let Some(&i) = tiles.iter().find(|&&i| self.ids[i] == id) {
+                return Some(i);
+            }
         }
         self.review
             .hover
@@ -1094,6 +1094,17 @@ impl App {
                 .filter(|i| !skip_thumb.contains(i))
                 .map(|i| (i, THUMB, Priority::Prefetch)),
         );
+        if let Some((id, _)) = self.sensor.confirmed {
+            if let Some(i) = self
+                .active_tile(&self.tiles())
+                .filter(|&i| self.ids[i] == id)
+            {
+                if !self.textures.uploading() && !self.sensor_loaded(id) {
+                    jobs.retain(|&(_, t, _)| t != FULL);
+                    jobs.push((i, FULL, Priority::Preview));
+                }
+            }
+        }
         let wanted: HashMap<_, _> = jobs
             .iter()
             .map(|&(i, t, p)| ((self.ids[i], t), p))
@@ -1105,22 +1116,29 @@ impl App {
             self.request(ctx, i, t, p)
         }
     }
-    fn store_thumb(&mut self, ctx: &Context, id: PhotoId, img: &DecodedImage) {
-        let mut b = Vec::with_capacity(img.rgba8.len() + 4);
+    fn store_thumb(&mut self, ctx: &Context, id: PhotoId, img: &DecodedImage, source: Source) {
+        let mut b = Vec::with_capacity(img.rgba8.len() + 5);
         b.extend(img.width.to_le_bytes());
+        b.push(match source {
+            Source::Embedded => 1,
+            Source::Companion => 2,
+            Source::Half => 3,
+            _ => 0,
+        });
         b.extend(&img.rgba8);
         self.ram.put(id.to_string(), b);
-        self.textures.put(
+        self.textures.put_source(
             ctx,
             (id, THUMB),
             [img.width as usize, img.height as usize],
             &img.rgba8,
+            source,
         );
     }
     fn drain(&mut self, ctx: &Context) {
         let tiles = self.tiles();
         let grid_only = self.mode() == ViewMode::Grid && !self.quick.is_open();
-        let full: Vec<_> = if grid_only {
+        let mut full: Vec<_> = if grid_only {
             vec![]
         } else if let Some(i) = self.quick.photo {
             zoom::wants_detail(self.quick.zoom)
@@ -1143,6 +1161,12 @@ impl App {
                 .collect()
         };
         let protected = self.active_tile(&tiles).map(|i| self.ids[i]);
+        if let Some(id) =
+            protected.filter(|&id| !grid_only && self.sensor.waiting_for(id) && !full.contains(&id))
+        {
+            full.push(id);
+        }
+        self.reconcile_sensor(protected.filter(|id| full.contains(id)));
         self.debounce.retain(&full);
         self.textures.release_full(&full);
         self.full_deferred.retain(|id| full.contains(id));
@@ -1162,9 +1186,19 @@ impl App {
                 continue;
             }
             match r {
-                Ok(img) => {
+                Ok(frame) => {
+                    let img = frame.image;
+                    if let Some(warning) = frame.warning {
+                        if j.tier == PREVIEW {
+                            self.sensor.error = Some((j.id, warning.clone()));
+                        }
+                        self.status = warning;
+                    }
                     if j.tier == FULL {
-                        match self.textures.start_full(j.id, img, protected) {
+                        match self
+                            .textures
+                            .start_detail(j.id, img, protected, frame.source)
+                        {
                             textures::StartFull::Accepted { evicted } => {
                                 self.full_deferred.extend(evicted);
                             }
@@ -1184,25 +1218,34 @@ impl App {
                         continue;
                     }
                     if j.tier == THUMB {
-                        self.store_thumb(ctx, j.id, &img);
+                        self.store_thumb(ctx, j.id, &img, frame.source);
                         continue;
                     }
                     if j.tier == PREVIEW && !self.textures.has((j.id, THUMB)) {
                         let thumb = downsample_rgba(&img, 256);
-                        self.store_thumb(ctx, j.id, &thumb);
+                        self.store_thumb(ctx, j.id, &thumb, frame.source);
                         self.pending.remove(&(j.id, THUMB));
                     }
-                    self.textures.put(
+                    self.textures.put_source(
                         ctx,
                         k,
                         [img.width as usize, img.height as usize],
                         &img.rgba8,
+                        frame.source,
                     )
                 }
                 Err(e) => {
                     self.status = format!("{}: {e}", j.path.display());
                     eprintln!("{}", self.status);
-                    self.failed.insert(k);
+                    if j.confirmed_bytes.is_some() {
+                        self.sensor.confirmed = None;
+                        self.sensor.error = Some((j.id, e));
+                    } else {
+                        self.failed.insert(k);
+                        if j.tier == FULL || j.tier == PREVIEW {
+                            self.sensor.error = Some((j.id, e));
+                        }
+                    }
                 }
             }
         }
@@ -1289,11 +1332,13 @@ impl eframe::App for App {
             && !self.sheet.active()
             && !ctx.wants_keyboard_input()
             && !ctx.memory(|m| m.any_popup_open())
+            && !self.sensor_input(ctx)
         {
             self.shortcuts(ctx)
         }
         self.drain(ctx);
         self.textures.pump(ctx);
+        self.finish_sensor();
         if self.mode() == ViewMode::Review {
             self.overlay(ctx);
             self.poll_active_job(ctx);

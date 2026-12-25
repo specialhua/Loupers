@@ -168,3 +168,62 @@ int im_volume(const char *p, int *local, int *internal, int *removable, int *sec
   return 1;
  }
 }
+
+#include <copyfile.h>
+#include <sys/acl.h>
+#include <sys/xattr.h>
+#include <sys/stat.h>
+
+// copyfile may silently omit protected attributes. Verify the staged file.
+static bool same_acl(int a, int b) {
+    errno = 0;
+    acl_t left = acl_get_fd(a);
+    int error = errno;
+    errno = 0;
+    acl_t right = acl_get_fd(b);
+    bool equal = !left && !right && error == ENOENT && errno == ENOENT;
+    if (left && right) {
+        char *x = acl_to_text(left, NULL), *y = acl_to_text(right, NULL);
+        equal = x && y && !strcmp(x, y);
+        if (x) acl_free(x);
+        if (y) acl_free(y);
+    }
+    if (left) acl_free(left);
+    if (right) acl_free(right);
+    return equal;
+}
+
+static bool same_attribute(int a, int b, const char *name) {
+    ssize_t size = fgetxattr(a, name, NULL, 0, 0, 0);
+    if (size < 0 || size > (16 << 20) || size != fgetxattr(b, name, NULL, 0, 0, 0)) return false;
+    if (!size) return true;
+    void *x = malloc(size), *y = malloc(size);
+    bool equal = x && y && fgetxattr(a, name, x, size, 0, 0) == size &&
+                 fgetxattr(b, name, y, size, 0, 0) == size && !memcmp(x, y, size);
+    free(x);
+    free(y);
+    return equal;
+}
+
+bool im_attributes(int a, int b) {
+    struct stat st;
+    if (fstat(a, &st) || st.st_nlink != 1 || !S_ISREG(st.st_mode)) return false;
+    if (fcopyfile(a, b, NULL, COPYFILE_ACL | COPYFILE_XATTR) || !same_acl(a,b)) return false;
+    ssize_t size = flistxattr(a, NULL, 0, 0);
+    if (size < 0 || size > (1 << 20) || size != flistxattr(b, NULL, 0, 0)) return false;
+    if (!size) return true;
+    char *names = malloc(size);
+    bool ok = names && flistxattr(a, names, size, 0) == size;
+    for (ssize_t i = 0; ok && i < size; i += strlen(names+i)+1)
+        ok = same_attribute(a, b, names+i);
+    free(names);
+    return ok;
+}
+
+#include <mach/mach.h>
+uint64_t im_footprint(void) {
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return info.phys_footprint;
+}

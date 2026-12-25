@@ -1,6 +1,7 @@
 use super::*;
 use std::ffi::{c_char, CStr, CString};
 extern "C" {
+    fn im_attributes(a: i32, b: i32) -> bool;
     fn im_image(p: *const c_char, n: u32, w: *mut u32, h: *mut u32) -> *mut u8;
     fn im_read(p: *const c_char, r: *mut i32) -> *mut c_char;
     fn im_write(
@@ -122,6 +123,27 @@ impl Thumbnail for Host {
     }
 }
 impl Embedded for Host {
+    fn preserve_attributes(&self, source: &Path, staged: &Path) -> Result<(), String> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let open = |p: &Path, write| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(write)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(p)
+                .map_err(|e| e.to_string())
+        };
+        let a = open(source, false)?;
+        let b = open(staged, true)?;
+        if unsafe { im_attributes(a.as_raw_fd(), b.as_raw_fd()) } {
+            Ok(())
+        } else {
+            Err(format!(
+                "Cannot safely replace {} (hard link, ACL or extended attributes)",
+                source.display()
+            ))
+        }
+    }
     fn read_native(&self, p: &Path) -> Result<Marks, String> {
         let mut r = 0;
         let label = unsafe { owned(im_read(path(p)?.as_ptr(), &mut r))? };
@@ -148,4 +170,54 @@ impl Embedded for Host {
             Ok(())
         }
     }
+}
+
+// Only map OS-managed font files. macOS installs new MobileAsset versions in
+// separate directories. The mapping retains its vnode after a rename/unlink.
+// egui holds a static borrow, so keep this one mapping for the process lifetime.
+pub(super) fn pingfang() -> Option<&'static [u8]> {
+    use std::{fs, os::fd::AsRawFd};
+    fn map(path: &Path) -> Option<&'static [u8]> {
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if !meta.is_file() || !(1..=256 << 20).contains(&len) {
+            return None;
+        }
+        // SAFETY: immutable system font, read-only private pages, never unmapped.
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            );
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(ptr.cast(), len))
+        }
+    }
+    if let Some(bytes) = map(Path::new("/System/Library/Fonts/PingFang.ttc")) {
+        return Some(bytes);
+    }
+    for dir in fs::read_dir("/System/Library/AssetsV2").ok()?.flatten() {
+        if !dir
+            .file_name()
+            .to_string_lossy()
+            .starts_with("com_apple_MobileAsset_Font")
+        {
+            continue;
+        }
+        if let Ok(assets) = fs::read_dir(dir.path()) {
+            for asset in assets.flatten() {
+                if let Some(bytes) = map(&asset.path().join("AssetData/PingFang.ttc")) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
 }

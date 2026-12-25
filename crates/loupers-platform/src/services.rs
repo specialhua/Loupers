@@ -159,6 +159,43 @@ mod fallback {
         }
     }
     impl Embedded for Host {
+        fn preserve_attributes(&self, source: &Path, _: &Path) -> Result<(), String> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if source
+                    .symlink_metadata()
+                    .map_err(|e| e.to_string())?
+                    .nlink()
+                    == 1
+                {
+                    return Ok(());
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                // BY_HANDLE_FILE_INFORMATION contains 13 DWORDs, including nNumberOfLinks.
+                extern "system" {
+                    fn GetFileInformationByHandle(
+                        file: *mut std::ffi::c_void,
+                        info: *mut u32,
+                    ) -> i32;
+                }
+                let file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+                let mut info = [0u32; 13];
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) }
+                    != 0
+                    && info[10] == 1
+                {
+                    return Ok(());
+                }
+            }
+            Err(format!(
+                "Cannot verify single link for {}",
+                source.display()
+            ))
+        }
         fn read_native(&self, _: &Path) -> Result<Marks, String> {
             Err("ImageIO unavailable".into())
         }

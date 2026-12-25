@@ -44,13 +44,15 @@ fn raw_rotation_and_companion_fallback() {
     fs::write(&path, fixtures::embedded(&preview(), 6)).unwrap();
     let pool = Pool::new(4, || {});
     pool.queue.submit(Job {
+        companion: None,
+        confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,
         id: 1,
         path: path.clone(),
         tier: DecodeTier::FullRes,
     });
-    let img = pool.rx.recv().unwrap().1.unwrap();
+    let img = pool.rx.recv().unwrap().1.unwrap().image;
     assert_eq!((img.width, img.height), (288, 1920));
     assert_eq!(pool.embedded_full.load(Ordering::Relaxed), 1);
     fs::write(&path, fixtures::embedded(&fixtures::jpeg(0, 1), 1)).unwrap();
@@ -63,6 +65,8 @@ fn raw_rotation_and_companion_fallback() {
 fn cancel_superseded_detail_while_worker_is_busy() {
     let queue = Scheduler::default();
     let job = |id, tier| Job {
+        companion: None,
+        confirmed_bytes: None,
         id,
         tier,
         generation: 0,
@@ -103,13 +107,15 @@ fn full_demosaic_bypasses_embedded_preview_and_tracks_path() {
     fs::write(&path, fixtures::dng()).unwrap();
     let pool = Pool::with_platform(2, || {}, None, true);
     pool.queue.submit(Job {
+        companion: None,
+        confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,
         id: 1,
         path: path.clone(),
         tier: DecodeTier::FullRes,
     });
-    let full = pool.rx.recv().unwrap().1.unwrap();
+    let full = pool.rx.recv().unwrap().1.unwrap().image;
     assert_eq!(
         pool.detail_stats
             .libraw_full_demosaic
@@ -157,4 +163,70 @@ fn measure_single_full_demosaic_rss() {
         ms,
         img.rgba8.len()
     );
+}
+
+#[test]
+fn preview_and_detail_follow_matched_jpeg_without_changing_raw_target() {
+    use loupers_media::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pair.DNG");
+    let pair = dir.path().join("PAIR.JpG");
+    let pool = Pool::new(1, || {});
+    let decode = |tier, confirmed_bytes| {
+        pool.queue.submit(Job {
+            generation: 0,
+            id: 1,
+            priority: Priority::Preview,
+            path: path.clone(),
+            companion: Some(pair.clone()),
+            tier,
+            confirmed_bytes,
+        });
+        let (job, result) = pool.rx.recv().unwrap();
+        assert_eq!(job.path, path);
+        result
+    };
+    let raw = fixtures::dng();
+    fs::write(&path, &raw).unwrap();
+    let estimate = loupers_media::full_estimate(&path).unwrap();
+    assert_eq!(estimate.bytes, 256 * 192 * 14);
+    let embedded = fixtures::embedded(&preview(), 6);
+    let mut rotated = fixtures::jpeg(0, 6);
+    let end = 4 + u16::from_be_bytes([rotated[4], rotated[5]]) as usize;
+    rotated.truncate(end);
+    rotated.extend_from_slice(&preview()[2..]);
+    fs::write(&pair, rotated).unwrap();
+    for tier in [DecodeTier::PreviewScreen, DecodeTier::FullRes] {
+        let frame = decode(tier, None).unwrap();
+        assert_eq!(frame.source, Source::Companion);
+        assert!(frame.image.height > frame.image.width);
+    }
+    assert_eq!(
+        decode(DecodeTier::FullRes, Some(estimate.bytes))
+            .unwrap()
+            .source,
+        Source::Sensor
+    );
+    assert!(decode(DecodeTier::FullRes, Some(estimate.bytes - 1)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    for bytes in [vec![255, 216, 255, 0], fixtures::jpeg(0, 1)] {
+        fs::write(&pair, bytes).unwrap();
+        assert_eq!(
+            decode(DecodeTier::FullRes, None).unwrap().source,
+            Source::Half
+        );
+    }
+    fs::write(&path, embedded).unwrap();
+    fs::write(&pair, preview()).unwrap();
+    for tier in [DecodeTier::PreviewScreen, DecodeTier::FullRes] {
+        let frame = decode(tier, None).unwrap();
+        assert_eq!(frame.source, Source::Embedded);
+        assert!(frame.image.height > frame.image.width);
+    }
+    assert!(decode(DecodeTier::FullRes, Some(u64::MAX)).is_err());
+    fs::remove_file(pair.clone()).unwrap();
+    fs::write(&path, fixtures::embedded(&fixtures::jpeg(1, 1), 1)).unwrap();
+    let retained = decode(DecodeTier::PreviewScreen, None).unwrap();
+    assert_eq!(retained.source, Source::Embedded);
+    assert!(retained.warning.is_some());
 }

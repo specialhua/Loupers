@@ -72,7 +72,12 @@ impl PathCounts {
         }
     }
 }
+fn memory() -> serde_json::Value {
+    json!({"current_rss":Host.process_rss_bytes(),"peak_rss":loupers_platform::usage().1,"physical_footprint":loupers_platform::physical_footprint()})
+}
 pub struct ZoomRun {
+    before: serde_json::Value,
+    fit_since: Option<Instant>,
     out: PathBuf,
     rows: Vec<usize>,
     results: Vec<serde_json::Value>,
@@ -99,6 +104,8 @@ impl ZoomRun {
             out,
             rows,
             results: vec![],
+            before: serde_json::Value::Null,
+            fit_since: None,
             step: Step::Preview,
             since: Instant::now(),
             before_detail: PathCounts::snapshot(&app.pool),
@@ -121,6 +128,7 @@ impl ZoomRun {
         assert!(a.failed.is_empty(), "failed to decode");
         match self.step {
             Step::Preview if a.textures.has((id, PREVIEW)) => {
+                self.before = memory();
                 a.zoom = 1.2;
                 self.step = Step::Bump;
                 self.since = Instant::now();
@@ -154,6 +162,9 @@ impl ZoomRun {
                 let mp = (sz.x as f64 * sz.y as f64) / 1_000_000.0;
                 self.results.push(json!({
                     "file": a.files[i].name(),
+                    "before_zoom":self.before,
+                    "detail":memory(),
+                    "sensor_dimensions":loupers_media::full_estimate(&a.files[i].path).ok().map(|e|[e.width,e.height]),
                     "path": a.files[i].path.display().to_string(),
                     "decode_path": decode_path,
                     "width": sz.x as u32,
@@ -191,6 +202,17 @@ impl ZoomRun {
             ctx.request_repaint();
             return;
         }
+        if self.fit_since.is_none() {
+            self.results[n - 1]["fit"] = memory();
+            self.fit_since = Some(Instant::now());
+        }
+        let wait = Duration::from_millis(750).saturating_sub(self.fit_since.unwrap().elapsed());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        self.results[n - 1]["idle"] = memory();
+        self.fit_since = None;
         if n < 5 {
             a.select(self.rows[n], Modifiers::NONE);
             a.scroll_to = Some(ScrollTo::Center);

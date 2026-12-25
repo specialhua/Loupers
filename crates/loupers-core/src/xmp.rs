@@ -16,6 +16,7 @@ fn err(e: impl ToString) -> String {
     e.to_string()
 }
 pub trait Embedded {
+    fn preserve_attributes(&self, source: &Path, staged: &Path) -> Result<()>;
     fn read_native(&self, p: &Path) -> Result<Marks>;
     fn copy_native(&self, p: &Path, tmp: &Path, m: &Marks, date: &str) -> Result<()>;
 }
@@ -275,28 +276,33 @@ pub fn write(p: &Path, m: &Marks, host: &dyn Embedded) -> Result<()> {
     let side = if raw { dark } else { sidecar(p) };
     let target = if raw { adobe } else { p.to_owned() };
     editable(&target)?;
-    let previous = target.metadata().ok();
+    let previous = match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => Some(meta),
+        Ok(_) => return Err("Invalid replacement target".into()),
+        Err(e) if raw && e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+    };
     let date = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(err)?;
     // Stage the secondary packet before publishing either file.
     // A malformed packet aborts the whole operation.
-    let mirror = if side.is_symlink() {
-        return Err("Sidecar symlink".into());
-    } else if side.is_file() {
-        editable(&side)?;
-        let old = fs::read_to_string(&side).map_err(err)?;
-        let mut f = tempfile::Builder::new()
-            .prefix(".loupers-")
-            .tempfile_in(side.parent().unwrap())
-            .map_err(err)?;
-        f.write_all(patch(&old, m, &date)?.as_bytes())
-            .map_err(err)?;
-        fs::set_permissions(f.path(), side.metadata().map_err(err)?.permissions()).map_err(err)?;
-        f.as_file().sync_all().map_err(err)?;
-        Some((f, old))
-    } else {
-        None
+    let mirror = match fs::symlink_metadata(&side) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+        Ok(meta) if !meta.is_file() => return Err("Invalid sidecar or symbolic link".into()),
+        Ok(meta) => {
+            editable(&side)?;
+            let old = fs::read_to_string(&side).map_err(err)?;
+            let mut f = tempfile::Builder::new()
+                .prefix(".loupers-")
+                .tempfile_in(side.parent().unwrap())
+                .map_err(err)?;
+            f.write_all(patch(&old, m, &date)?.as_bytes())
+                .map_err(err)?;
+            fs::set_permissions(f.path(), meta.permissions()).map_err(err)?;
+            Some((f, old))
+        }
     };
     let mut tmp = tempfile::Builder::new()
         .prefix(".loupers-")
@@ -337,16 +343,28 @@ pub fn write(p: &Path, m: &Marks, host: &dyn Embedded) -> Result<()> {
     if previous.clone().map(stamp) != target.metadata().ok().map(stamp) {
         return Err("File changed externally".into());
     }
-    if let Some(meta) = previous {
-        fs::set_permissions(tmp.path(), meta.permissions()).map_err(err)?
+    if let Some(meta) = &previous {
+        fs::set_permissions(tmp.path(), meta.permissions()).map_err(err)?;
+        host.preserve_attributes(&target, tmp.path())?;
     }
-    tmp.as_file().sync_all().map_err(err)?;
-    if let Some((_, old)) = &mirror {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(tmp.path())
+        .map_err(err)?
+        .sync_all()
+        .map_err(err)?;
+    if let Some((f, old)) = &mirror {
+        host.preserve_attributes(&side, f.path())?;
+        f.as_file().sync_all().map_err(err)?;
         if fs::read_to_string(&side).map_err(err)? != *old {
             return Err("Sidecar changed externally".into());
         }
     }
-    tmp.persist(target).map_err(err)?;
+    if previous.is_some() {
+        tmp.persist(target).map_err(err)?;
+    } else {
+        tmp.persist_noclobber(target).map_err(err)?;
+    }
     if let Some((f, _)) = mirror {
         f.persist(side)
             .map_err(|e| format!("Primary XMP saved, sidecar update failed: {e}"))?;

@@ -88,3 +88,26 @@ pub fn simplified_chinese() -> bool {
 }
 mod exclusive;
 pub use exclusive::exclusive;
+
+pub fn physical_footprint() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn im_footprint() -> u64;
+        }
+        let bytes = unsafe { im_footprint() };
+        (bytes > 0).then_some(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+pub fn pingfang() -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    {
+        static DATA: std::sync::OnceLock<Option<&'static [u8]>> = std::sync::OnceLock::new();
+        *DATA.get_or_init(mac::pingfang)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}

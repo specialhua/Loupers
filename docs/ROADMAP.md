@@ -52,9 +52,11 @@ The seven phases below set the order of work. Release numbers remain open. The p
 
 ### Phase 1 — Protect files and make full RAW decoding explicit
 
-- [ ] **Preserve file attributes on metadata writes.** Keep atomic replacement. Preserve macOS extended attributes and ACLs on existing XMP sidecars and rendered images, or fail before replacement. Reject unsafe changes to multiply linked files. Test both sidecar naming conventions, hard links and embedded writes. Distinguish pixel preservation from filesystem guarantees in both READMEs.
-- [ ] **Check memory before decoding.** Inspect RAW dimensions after opening and before unpacking. Estimate sensor, working and output buffers for the requested mode, configure LibRaw's allocation limit and retain final output checks. Reject unsafe dimensions early. Budget PNG and TIFF thumbnail fallback before full-frame allocation, retaining native scaling and embedded previews where available.
-- [ ] **Prefer JPEG for large RAWs.** Apply the following behavior consistently in Preview, Grid quick look, Compare and Review. Use estimated decode cost to identify expensive files. Include 40 MP and larger samples in testing.
+Implemented and [tested on synthetic 40.8 MP DNGs](PHASE1.md). Real-camera and SD-card verification remains open. The full-sensor benchmark still exceeds the script’s 400 MB gate.
+
+- [x] **Preserve file attributes on metadata writes.** Keep atomic replacement. Preserve macOS extended attributes and ACLs on existing XMP sidecars and rendered images, or fail before replacement. Reject unsafe changes to multiply linked files. Test both sidecar naming conventions, hard links and embedded writes. Distinguish pixel preservation from filesystem guarantees in both READMEs.
+- [x] **Check memory before decoding.** Inspect RAW dimensions after opening and before unpacking. Estimate sensor, working and output buffers for the requested mode, configure LibRaw's allocation limit and retain final output checks. Reject unsafe dimensions early. Budget PNG and TIFF thumbnail fallback before full-frame allocation, retaining native scaling and embedded previews where available.
+- [x] **Prefer JPEG for large RAWs.** Apply the following behavior consistently in Preview, Grid quick look, Compare and Review. Use estimated decode cost to identify expensive files. Include 40 MP and larger samples in testing.
 
 | User action or condition | Expected behavior |
 |---|---|

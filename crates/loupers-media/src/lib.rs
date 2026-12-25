@@ -4,6 +4,31 @@ pub mod cache;
 mod extract;
 pub mod fixtures;
 mod raw;
+pub use raw::{full_estimate, Estimate};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Rendered,
+    Embedded,
+    Companion,
+    Half,
+    Sensor,
+}
+pub struct Frame {
+    pub image: DecodedImage,
+    pub source: Source,
+    pub warning: Option<String>,
+}
+impl Frame {
+    fn new(image: DecodedImage, source: Source) -> Self {
+        Self {
+            image,
+            source,
+            warning: None,
+        }
+    }
+}
+
 use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageReader};
 use loupers_core::*;
 use std::{
@@ -26,19 +51,22 @@ pub struct DetailStats {
     pub libraw_full_demosaic: AtomicU64,
     pub rendered_full: AtomicU64,
 }
-fn sensor(p: &Path, half: bool, max_dim: Option<u32>) -> Result<DecodedImage, String> {
+fn sensor(
+    p: &Path,
+    half: bool,
+    max_dim: Option<u32>,
+    confirmed: Option<u64>,
+) -> Result<DecodedImage, String> {
     let _permit = RAW_GATE.lock().unwrap_or_else(|e| e.into_inner());
     // Hold RAW_GATE across LibRaw decode and any downsampling so large
     // intermediate buffers never overlap across pool threads.
-    raw::Raw::new().decode_scaled(p, half, max_dim)
+    raw::Raw::new()?.decode_scaled(p, half, max_dim, confirmed)
 }
 pub fn decode_full_demosaic(p: &Path) -> Result<DecodedImage, String> {
-    detail(p, None, true, None)
+    detail(p, None, Some(u64::MAX), None, None).map(|f| f.image)
 }
-fn high_res(p: &Path) -> Option<DynamicImage> {
-    let (data, o) = extract::embedded(p).ok()?;
-    let data = data?;
-    let reader = || ImageReader::with_format(std::io::Cursor::new(&data), image::ImageFormat::Jpeg);
+fn high_res(data: &[u8], o: u8) -> Option<DynamicImage> {
+    let reader = || ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Jpeg);
     let (w, h) = reader().into_dimensions().ok()?;
     if w.max(h) < 1920 {
         return None;
@@ -47,12 +75,11 @@ fn high_res(p: &Path) -> Option<DynamicImage> {
     // crate's JPEG backend, but going through RGB allocates another full frame.
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let pixels = w as u64 * h as u64;
-    if pixels > 100_000_000 {
+    if pixels > 224_000_000 / 4 {
         return None;
     }
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder =
-        zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.decode_headers().ok()?;
     if decoder.output_buffer_size() != Some(pixels as usize * 4) {
         return decode(reader(), o).ok();
@@ -70,71 +97,128 @@ fn high_res(p: &Path) -> Option<DynamicImage> {
     }
     Some(img)
 }
+
+fn resized(mut img: DynamicImage, n: u32) -> DecodedImage {
+    if img.width().max(img.height()) > n {
+        img = img.thumbnail(n, n);
+    }
+    rgba(img)
+}
+
+fn raw_preview(p: &Path, dim: Option<u32>, pair: Option<&Path>) -> Result<Frame, String> {
+    if dim == Some(0) {
+        return Err("zero dimension".into());
+    }
+    let mut backup = None;
+    if let Ok((Some(data), o)) = extract::embedded(p) {
+        if let Some(n) = dim {
+            if let Some(im) = fast::bytes(&data, n, o) {
+                let image = resized(im, n);
+                let suitable = image.width.max(image.height) >= n;
+                let frame = Frame::new(image, Source::Embedded);
+                if suitable {
+                    return Ok(frame);
+                }
+                backup = Some(frame);
+            }
+        } else if let Some(im) = high_res(&data, o) {
+            return Ok(Frame::new(rgba(im), Source::Embedded));
+        }
+    }
+    let candidates = pair.map(Path::to_owned).into_iter().chain(
+        ["JPG", "jpg", "JPEG", "jpeg"]
+            .into_iter()
+            .filter(|_| pair.is_none())
+            .map(|ext| p.with_extension(ext)),
+    );
+    for path in candidates {
+        if !path.is_file() || path.is_symlink() {
+            continue;
+        }
+        let Some((w, h)) = ImageReader::open(&path)
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+        else {
+            continue;
+        };
+        let long = w.max(h);
+        if let Some(n) = dim {
+            if let Some(img) = fast::file(&path, n) {
+                let frame = Frame::new(resized(img, n), Source::Companion);
+                if long >= n {
+                    return Ok(frame);
+                }
+                if backup
+                    .as_ref()
+                    .is_none_or(|b| b.image.width.max(b.image.height) < long)
+                {
+                    backup = Some(frame)
+                }
+            }
+        } else if long >= 1920 && path.metadata().is_ok_and(|m| m.len() <= 32 << 20) {
+            use std::io::Read;
+            let mut data = Vec::new();
+            if std::fs::File::open(&path)
+                .and_then(|f| f.take(32 << 20).read_to_end(&mut data))
+                .is_ok()
+            {
+                if let Some(img) = high_res(&data, 0) {
+                    return Ok(Frame::new(rgba(img), Source::Companion));
+                }
+            }
+        }
+    }
+    match sensor(p, true, dim, None) {
+        Ok(img) => Ok(Frame::new(img, Source::Half)),
+        Err(e) => match backup {
+            Some(mut frame) => {
+                frame.warning = Some(e);
+                Ok(frame)
+            }
+            None => Err(e),
+        },
+    }
+}
+
 fn detail(
     p: &Path,
     platform: Option<&dyn Thumbnail>,
-    demosaic: bool,
+    confirmed: Option<u64>,
     stats: Option<&DetailStats>,
-) -> Result<DecodedImage, String> {
+    pair: Option<&Path>,
+) -> Result<Frame, String> {
     let _permit = FULL_GATE.lock().unwrap_or_else(|e| e.into_inner());
-
-    let ext = catalog::ext(p);
-    if catalog::RAW.contains(&ext.as_str()) {
-        if !demosaic {
-            if let Some(img) = high_res(p) {
-                if let Some(s) = stats {
-                    s.embedded_full.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(rgba(img));
-            }
-            for suffix in ["JPG", "jpg", "JPEG", "jpeg"] {
-                let pair = p.with_extension(suffix);
-                if !pair.is_file() || pair.is_symlink() {
-                    continue;
-                }
-                if let Some(host) = platform {
-                    if let Ok(img) = host.scaled(&pair, 0) {
-                        if img.width.max(img.height) >= 1920 {
-                            if let Some(s) = stats {
-                                s.companion_full.fetch_add(1, Ordering::Relaxed);
-                            }
-                            return Ok(img);
-                        }
-                    }
-                }
-                if let Ok(img) = load_mode(&pair, None, true) {
-                    if img.width.max(img.height) >= 1920 {
-                        if let Some(s) = stats {
-                            s.companion_full.fetch_add(1, Ordering::Relaxed);
-                        }
-                        return Ok(img);
-                    }
-                }
-            }
-        }
-        let img = sensor(p, !demosaic, None)?;
+    if catalog::RAW.contains(&catalog::ext(p).as_str()) {
+        let frame = if confirmed.is_some() {
+            Frame::new(sensor(p, false, None, confirmed)?, Source::Sensor)
+        } else {
+            raw_preview(p, None, pair)?
+        };
         if let Some(s) = stats {
-            if demosaic {
-                s.libraw_full_demosaic.fetch_add(1, Ordering::Relaxed);
-            } else {
-                s.libraw_half_full.fetch_add(1, Ordering::Relaxed);
-            }
+            let counter = match frame.source {
+                Source::Embedded => &s.embedded_full,
+                Source::Companion => &s.companion_full,
+                Source::Half => &s.libraw_half_full,
+                Source::Sensor => &s.libraw_full_demosaic,
+                Source::Rendered => unreachable!(),
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
-        return Ok(img);
+        return Ok(frame);
     }
     if let Some(host) = platform {
         if let Ok(img) = host.scaled(p, 0) {
             if let Some(s) = stats {
                 s.rendered_full.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(img);
+            return Ok(Frame::new(img, Source::Rendered));
         }
     }
-    let img = load_mode(p, None, true)?;
+    let img = load(p, None)?;
     if let Some(s) = stats {
         s.rendered_full.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(img)
+    Ok(Frame::new(img, Source::Rendered))
 }
 fn decode<R: std::io::BufRead + std::io::Seek>(
     r: ImageReader<R>,
@@ -150,14 +234,7 @@ fn decode<R: std::io::BufRead + std::io::Seek>(
     Ok(img)
 }
 fn load(p: &Path, dim: Option<u32>) -> Result<DecodedImage, String> {
-    load_mode(p, dim, false)
-}
-fn load_mode(p: &Path, dim: Option<u32>, half: bool) -> Result<DecodedImage, String> {
-    let ext = p
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
+    let ext = catalog::ext(p);
     let embedded = dim.and_then(|n| {
         if n <= 256 {
             if let Some(img) = fast::small(p) {
@@ -179,9 +256,24 @@ fn load_mode(p: &Path, dim: Option<u32>, half: bool) -> Result<DecodedImage, Str
         if dim.is_some() && matches!(ext.as_str(), "jpg" | "jpeg") {
             return Err("Cannot decode JPEG within scaled budget".into());
         }
-        decode(ImageReader::open(p).map_err(|e| e.to_string())?, 0).map_err(|e| e.to_string())?
+        let mut reader = ImageReader::open(p).map_err(|e| e.to_string())?;
+        if dim.is_some() {
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(64 << 20);
+            reader.limits(limits);
+            let mut dec = reader.into_decoder().map_err(|e| e.to_string())?;
+            let (w, h) = dec.dimensions();
+            // Allow for orientation and thumbnail conversion before allocating a frame.
+            check_thumbnail(w, h, dec.total_bytes())?;
+            let orientation = dec.orientation().map_err(|e| e.to_string())?;
+            let mut im = DynamicImage::from_decoder(dec).map_err(|e| e.to_string())?;
+            im.apply_orientation(orientation);
+            im
+        } else {
+            decode(reader, 0).map_err(|e| e.to_string())?
+        }
     } else {
-        return sensor(p, half || dim.is_some(), dim);
+        return Err(format!("Unsupported image format: {ext}"));
     };
     if let Some(n) = dim {
         if n == 0 {
@@ -192,6 +284,15 @@ fn load_mode(p: &Path, dim: Option<u32>, half: bool) -> Result<DecodedImage, Str
         }
     }
     Ok(rgba(img))
+}
+fn check_thumbnail(w: u32, h: u32, bytes: u64) -> Result<(), String> {
+    if w == 0
+        || h == 0
+        || bytes.max(u64::from(w).saturating_mul(h.into()).saturating_mul(4)) > 32 << 20
+    {
+        return Err(format!("Thumbnail {w}×{h} exceeds 64 MiB working budget"));
+    }
+    Ok(())
 }
 fn rgba(img: DynamicImage) -> DecodedImage {
     DecodedImage {
@@ -205,13 +306,16 @@ impl MediaDecoder for Decoder {
         extract::embedded(p).map(|x| x.0).map_err(|e| e.to_string())
     }
     fn decode_thumbnail(&self, p: &Path, n: u32) -> Result<DecodedImage, String> {
+        if catalog::RAW.contains(&catalog::ext(p).as_str()) {
+            return raw_preview(p, Some(n), None).map(|f| f.image);
+        }
         load(p, Some(n))
     }
     fn decode_full_res(&self, p: &Path) -> Result<DecodedImage, String> {
-        detail(p, None, false, None)
+        detail(p, None, None, None, None).map(|f| f.image)
     }
 }
-pub type Output = (Job, Result<DecodedImage, String>);
+pub type Output = (Job, Result<Frame, String>);
 pub struct Pool {
     pub embedded_full: Arc<AtomicU64>,
     pub detail_stats: Arc<DetailStats>,
@@ -254,43 +358,45 @@ impl Pool {
                         let ext = catalog::ext(&j.path);
                         let r = if n == 0 {
                             let before = stats.embedded_full.load(Ordering::Relaxed);
-                            let res = detail(&j.path, platform.as_deref(), demosaic, Some(&stats));
+                            let res = detail(
+                                &j.path,
+                                platform.as_deref(),
+                                j.confirmed_bytes.or(demosaic.then_some(u64::MAX)),
+                                Some(&stats),
+                                j.companion.as_deref(),
+                            );
                             let after = stats.embedded_full.load(Ordering::Relaxed);
                             if after > before {
                                 embedded.fetch_add(after - before, Ordering::Relaxed);
                             }
                             res
-                        } else {
-                            if n == 256 {
-                                fast::small(&j.path).map(|im| {
-                                    rgba(if im.width().max(im.height()) > 256 {
-                                        im.thumbnail(256, 256)
-                                    } else {
-                                        im
+                        } else if catalog::RAW.contains(&ext.as_str()) {
+                            if n == 256 && ext == "raf" {
+                                fast::small(&j.path)
+                                    .map(|im| Ok(Frame::new(resized(im, n), Source::Embedded)))
+                                    .unwrap_or_else(|| {
+                                        raw_preview(&j.path, Some(n), j.companion.as_deref())
                                     })
-                                })
                             } else {
-                                None
+                                raw_preview(&j.path, Some(n), j.companion.as_deref())
                             }
-                            .map(Ok)
-                            .unwrap_or_else(|| {
-                                if ext == "raf" && n > 0 {
-                                    if let Some(im) = fast::file(&j.path, n) {
-                                        return Ok(rgba(im.thumbnail(n, n)));
-                                    }
-                                }
-                                if let Some(ref platform) = platform {
-                                    if (!catalog::RAW.contains(&ext.as_str())
-                                        || n > 0 && ext != "dng")
-                                        && !matches!(ext.as_str(), "tif" | "tiff")
-                                    {
-                                        if let Ok(img) = platform.scaled(&j.path, n) {
-                                            return Ok(img);
-                                        }
-                                    }
-                                }
-                                load_mode(&j.path, Some(n), true)
-                            })
+                        } else {
+                            let small = (n == 256)
+                                .then(|| fast::small(&j.path))
+                                .flatten()
+                                .map(|im| resized(im, n));
+                            let embedded = matches!(ext.as_str(), "tif" | "tiff")
+                                .then(|| {
+                                    let (data, o) = extract::embedded(&j.path).ok()?;
+                                    Some(resized(fast::bytes(&data?, n, o)?, n))
+                                })
+                                .flatten();
+                            small
+                                .or(embedded)
+                                .or_else(|| platform.as_ref()?.scaled(&j.path, n).ok())
+                                .map(Ok)
+                                .unwrap_or_else(|| load(&j.path, Some(n)))
+                                .map(|img| Frame::new(img, Source::Rendered))
                         };
                         if q.finish(&j) {
                             if tx.send((j, r)).is_err() {
@@ -321,3 +427,11 @@ impl Drop for Pool {
     }
 }
 pub mod similar;
+
+#[test]
+fn thumbnail_budget_counts_bit_depth_and_orientation_scratch() {
+    assert!(check_thumbnail(2048, 2048, 32 << 20).is_ok());
+    assert!(check_thumbnail(2048, 2048, 64 << 20).is_err());
+    assert!(check_thumbnail(8000, 5100, 40_800_000).is_err());
+    assert!(check_thumbnail(u32::MAX, u32::MAX, u64::MAX).is_err());
+}

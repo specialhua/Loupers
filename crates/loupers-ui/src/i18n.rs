@@ -135,6 +135,14 @@ info => ("EXIF details","EXIF 详情"),
 }
 
 strings! {
+    raw_title => ("Full-resolution RAW","全尺寸 RAW"),
+    raw_cost => ("Estimated decode buffers. Decoding may take several seconds and use additional memory.","预计解码缓冲区。解码可能耗时数秒，实际内存占用会更高。"),
+    raw_decode => ("Decode","开始解码"),
+    raw_loading => ("Decoding RAW · Esc to cancel","正在解码 RAW · Esc 取消"),
+    raw_embedded => ("Embedded JPEG","内嵌 JPEG"),
+    raw_pair => ("Companion JPEG","配对 JPEG"),
+    raw_half => ("Half-size RAW","半尺寸 RAW"),
+    raw_thumb => ("Thumbnail","缩略图"),
     cancel => ("Cancel","取消"),
     find => ("Bursts","连拍"),
     groups => ("Groups","分组"),
