@@ -202,12 +202,12 @@ impl App {
             .max_by_key(|(_, p)| p.components().count())
             .map(|(i, _)| i)
     }
-    pub(crate) fn add_root(&mut self, ctx: &Context, path: PathBuf) {
+    pub(crate) fn accept_root(&mut self, ctx: &Context, path: Option<PathBuf>) {
         if self.sheet.has_job() {
             return;
         }
-        if let Ok(p) = path.canonicalize() {
-            if p.is_dir() && !self.settings.roots.contains(&p) {
+        if let Some(p) = path {
+            if !self.settings.roots.contains(&p) {
                 self.settings.roots.push(p.clone());
                 self.lib.input.clear();
                 self.lib.root_states.insert(
@@ -219,9 +219,7 @@ impl App {
                     },
                 );
                 if let Some(w) = &mut self.lib.watcher {
-                    if let Err(e) = w.add(&p) {
-                        self.status = e.to_string()
-                    }
+                    w.add(&p);
                 }
                 self.lib.refresh(ctx, &self.settings.roots);
                 self.lib.probe_roots(ctx, &self.settings.roots);
@@ -283,19 +281,8 @@ impl App {
                         .root_states
                         .get(&root)
                         .is_some_and(library::RootState::is_offline);
-                    let exists = root.is_dir();
-                    if !exists {
-                        self.lib.root_states.entry(root.clone()).or_default().online = Some(false);
-                        if let Some(w) = &mut self.lib.watcher {
-                            w.remove(&root);
-                        }
-                        self.lib.children.clear();
-                    }
                     self.folder(root);
-                    if !exists || was_offline {
-                        if !exists {
-                            self.status = self.lang().offline_folder().into();
-                        }
+                    if was_offline {
                         self.lib.probe_roots(ctx, &self.settings.roots);
                     }
                 }
@@ -304,22 +291,11 @@ impl App {
                 self.folder(p);
             }
             NavTarget::SearchHit(p) => {
-                if p.is_dir() {
+                if self.lib.children.values().any(|dirs| dirs.contains(&p)) {
                     self.folder(p);
-                } else if p.is_file() {
-                    if let Some(parent) = p.parent() {
-                        self.folder(parent.to_owned());
-                        if let Some(i) = self
-                            .files
-                            .iter()
-                            .position(|f| f.path == p || f.companions.contains(&p))
-                        {
-                            self.select(i, Modifiers::NONE);
-                            self.scroll_to = Some(ScrollTo::Center);
-                        }
-                    }
-                } else {
-                    self.status = self.lang().missing().into();
+                } else if let Some(parent) = p.parent() {
+                    self.folder(parent.to_owned());
+                    self.browsing.focus = Some(p);
                 }
             }
         }

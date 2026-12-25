@@ -6,32 +6,54 @@ use loupers_core::{
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 pub struct Monitor {
     watch: RecommendedWatcher,
     rx: mpsc::Receiver<Vec<PathBuf>>,
+    overflow: Arc<AtomicBool>,
     queued: HashMap<PathBuf, Instant>,
     roots: HashSet<PathBuf>,
 }
 impl Monitor {
     pub fn new(wake: impl Fn() + Send + 'static) -> notify::Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(128);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let flag = overflow.clone();
         let watch = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
-            if let Ok(e) = e {
-                if !matches!(e.kind, EventKind::Access(_)) {
-                    let _ = tx.send(e.paths);
-                    wake()
+            match e {
+                Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+                Ok(e) if !e.need_rescan() && e.paths.len() <= 128 => {
+                    if tx.try_send(e.paths).is_err() {
+                        flag.store(true, Ordering::Release);
+                    }
                 }
+                _ => flag.store(true, Ordering::Release),
             }
+            wake()
         })?;
         Ok(Self {
             watch,
+            overflow,
             rx,
             queued: HashMap::new(),
             roots: HashSet::new(),
         })
+    }
+    pub fn set_roots(&mut self, desired: &HashSet<PathBuf>) -> Vec<(PathBuf, String)> {
+        let removed: Vec<_> = self.roots.difference(desired).cloned().collect();
+        for p in removed {
+            self.remove(&p)
+        }
+        let added: Vec<_> = desired.difference(&self.roots).cloned().collect();
+        added
+            .into_iter()
+            .filter_map(|p| self.add(&p).err().map(|e| (p, e.to_string())))
+            .collect()
     }
     pub fn add(&mut self, p: &Path) -> notify::Result<()> {
         self.watch.watch(p, RecursiveMode::Recursive)?;
@@ -43,9 +65,13 @@ impl Monitor {
         self.queued.retain(|k, _| !k.starts_with(p));
         let _ = self.watch.unwatch(p);
     }
+    /// An event flood needs a full refresh, including a nested current folder.
+    pub fn take_overflow(&self) -> bool {
+        self.overflow.swap(false, Ordering::AcqRel)
+    }
     pub fn poll(&mut self) -> (Vec<PathBuf>, Option<Duration>) {
         let now = Instant::now();
-        for paths in self.rx.try_iter() {
+        for paths in self.rx.try_iter().take(128) {
             for p in paths {
                 if !visible(&p) || !self.roots.iter().any(|r| p.starts_with(r)) {
                     continue;
@@ -55,6 +81,10 @@ impl Monitor {
                 } else {
                     300
                 };
+                if self.queued.len() >= 4096 {
+                    self.queued.clear();
+                    self.overflow.store(true, Ordering::Release);
+                }
                 self.queued.insert(p, now + Duration::from_millis(delay));
             }
         }
@@ -227,28 +257,40 @@ impl Batch {
     }
 }
 pub fn trash(paths: Vec<PathBuf>) -> Result<Batch, String> {
-    let mut unique = HashSet::new();
-    for p in &paths {
-        editable(p)?;
-        if !p.is_file() {
-            return Err(format!("Missing {}", p.display()));
-        }
-    }
     let mut batch = Batch::default();
-    for p in paths {
-        if unique.insert(p.clone()) {
-            match native::trash(&p) {
-                Ok(t) => batch.0.push((t, p)),
-                Err(e) => {
-                    batch
-                        .restore()
-                        .map_err(|s| format!("{e}. Rollback failed: {s}"))?;
-                    return Err(e);
+    batch.move_files(paths)?;
+    Ok(batch)
+}
+impl Batch {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Keep unrestored paths available to Undo even when rollback fails.
+    pub fn move_files(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        assert!(self.is_empty());
+        let mut unique = HashSet::new();
+        for p in &paths {
+            editable(p)?;
+            if !p.is_file() {
+                return Err(format!("Missing {}", p.display()));
+            }
+        }
+        let batch = self;
+        for p in paths {
+            if unique.insert(p.clone()) {
+                match native::trash(&p) {
+                    Ok(t) => batch.0.push((t, p)),
+                    Err(e) => {
+                        batch
+                            .restore()
+                            .map_err(|s| format!("{e}. Rollback failed: {s}"))?;
+                        return Err(e);
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(batch)
 }
 pub fn editors() -> Vec<String> {
     #[cfg(not(target_os = "macos"))]

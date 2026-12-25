@@ -113,7 +113,7 @@ impl App {
         let mut changed = ui
             .radio_value(&mut self.settings.editor, None, l.system())
             .changed();
-        for e in &self.editors {
+        for e in &self.lib.editors {
             let name = Path::new(e).file_stem().unwrap().to_string_lossy();
             changed |= ui
                 .radio_value(&mut self.settings.editor, Some(e.clone()), name)

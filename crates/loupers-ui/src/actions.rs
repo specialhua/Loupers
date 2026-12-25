@@ -323,29 +323,12 @@ impl App {
                 if targets.is_empty() {
                     return;
                 }
-                let paths = targets
-                    .iter()
-                    .flat_map(|&i| self.files[i].bundle())
-                    .collect();
-                match loupers_platform::trash(paths) {
-                    Ok(b) => {
-                        self.undo.push(b);
-                        self.reload(&[]);
-                        self.status = self.lang().trashed().into()
-                    }
-                    Err(e) => self.status = e,
-                }
+                let files = targets.into_iter().map(|i| self.files[i].clone()).collect();
+                self.start_trash(files, None);
             }
             Undo => {
-                if let Some(batch) = self.undo.last_mut() {
-                    match batch.restore() {
-                        Ok(()) => {
-                            self.undo.pop();
-                            self.reload(&[]);
-                            self.status = self.lang().restored().into()
-                        }
-                        Err(e) => self.status = e,
-                    }
+                if let Some(batch) = self.undo.pop() {
+                    self.start_trash(vec![], Some(batch))
                 }
             }
         }

@@ -111,6 +111,16 @@ impl Textures {
             self.full_bytes -= self.full.pop(&id).unwrap().bytes;
         }
     }
+    pub fn retain_previews(&mut self, keep: impl Fn(PhotoId) -> bool) {
+        let stale: Vec<_> = self
+            .previews
+            .iter()
+            .filter_map(|(&k, _)| (!keep(k.0)).then_some(k))
+            .collect();
+        for k in stale {
+            self.preview_bytes -= self.previews.pop(&k).unwrap().0.byte_size();
+        }
+    }
     pub fn release_full(&mut self, ids: &[PhotoId]) {
         if self.upload.as_ref().is_some_and(|u| !ids.contains(&u.id)) {
             self.upload = None

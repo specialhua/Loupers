@@ -111,3 +111,12 @@ pub fn pingfang() -> Option<&'static [u8]> {
     #[cfg(not(target_os = "macos"))]
     None
 }
+pub fn sfns() -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    {
+        static DATA: std::sync::OnceLock<Option<&'static [u8]>> = std::sync::OnceLock::new();
+        *DATA.get_or_init(mac::sfns)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}

@@ -175,31 +175,35 @@ impl Embedded for Host {
 // Only map OS-managed font files. macOS installs new MobileAsset versions in
 // separate directories. The mapping retains its vnode after a rename/unlink.
 // egui holds a static borrow, so keep this one mapping for the process lifetime.
-pub(super) fn pingfang() -> Option<&'static [u8]> {
+fn map(path: &Path) -> Option<&'static [u8]> {
     use std::{fs, os::fd::AsRawFd};
-    fn map(path: &Path) -> Option<&'static [u8]> {
-        let file = fs::File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        let len = usize::try_from(meta.len()).ok()?;
-        if !meta.is_file() || !(1..=256 << 20).contains(&len) {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let len = usize::try_from(meta.len()).ok()?;
+    if !meta.is_file() || !(1..=256 << 20).contains(&len) {
+        return None;
+    }
+    // SAFETY: immutable system font, read-only private pages, never unmapped.
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
         }
-        // SAFETY: immutable system font, read-only private pages, never unmapped.
-        unsafe {
-            let ptr = libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            );
-            if ptr == libc::MAP_FAILED || ptr.is_null() {
-                return None;
-            }
-            Some(std::slice::from_raw_parts(ptr.cast(), len))
-        }
+        Some(std::slice::from_raw_parts(ptr.cast(), len))
     }
+}
+pub(super) fn sfns() -> Option<&'static [u8]> {
+    map(Path::new("/System/Library/Fonts/SFNS.ttf"))
+}
+pub(super) fn pingfang() -> Option<&'static [u8]> {
+    use std::fs;
     if let Some(bytes) = map(Path::new("/System/Library/Fonts/PingFang.ttc")) {
         return Some(bytes);
     }

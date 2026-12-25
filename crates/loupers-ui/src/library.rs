@@ -112,8 +112,103 @@ impl Settings {
         }
     }
 }
+// One running task and one replaceable request per kind of I/O.
+// A blocked filesystem call never causes another worker to be spawned.
+type Task = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+pub struct Latest(Arc<std::sync::Mutex<Slot>>);
+#[derive(Default)]
+struct Slot {
+    running: bool,
+    next: Option<Task>,
+}
+impl Latest {
+    pub fn submit(&self, task: impl FnOnce() + Send + 'static) {
+        let slot = self.0.clone();
+        let mut state = slot.lock().unwrap();
+        if state.running {
+            state.next = Some(Box::new(task));
+            return;
+        }
+        state.running = true;
+        drop(state);
+        std::thread::spawn(move || {
+            let mut run: Task = Box::new(task);
+            loop {
+                run();
+                let mut state = slot.lock().unwrap();
+                if let Some(next) = state.next.take() {
+                    run = next
+                } else {
+                    state.running = false;
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Registration may enumerate an entire mounted volume. Only the background
+/// worker waits for the native watcher. The UI polls opportunistically.
+pub struct Watching {
+    worker: Latest,
+    native: Arc<std::sync::Mutex<loupers_platform::Monitor>>,
+    desired: HashSet<PathBuf>,
+    ctx: Context,
+    errors: mpsc::SyncSender<Message>,
+}
+impl Watching {
+    fn new(ctx: &Context, roots: &[PathBuf], errors: mpsc::SyncSender<Message>) -> Option<Self> {
+        let c = ctx.clone();
+        let native = loupers_platform::Monitor::new(move || ready(&c)).ok()?;
+        let w = Self {
+            worker: Default::default(),
+            native: Arc::new(std::sync::Mutex::new(native)),
+            desired: roots.iter().cloned().collect(),
+            ctx: ctx.clone(),
+            errors,
+        };
+        w.sync();
+        Some(w)
+    }
+    fn sync(&self) {
+        let desired = self.desired.clone();
+        let native = self.native.clone();
+        let ctx = self.ctx.clone();
+        let errors = self.errors.clone();
+        self.worker.submit(move || {
+            let failures = native.lock().unwrap().set_roots(&desired);
+            for (path, msg) in failures {
+                if errors.send(Message::WatchError(path, msg)).is_err() {
+                    break;
+                }
+                ready(&ctx)
+            }
+            ready(&ctx);
+        });
+    }
+    pub fn add(&mut self, p: &Path) {
+        self.desired.insert(p.into());
+        self.sync()
+    }
+    pub fn remove(&mut self, p: &Path) {
+        if self.desired.remove(p) {
+            self.sync()
+        }
+    }
+    pub fn poll(&self) -> (Vec<PathBuf>, Option<std::time::Duration>, bool) {
+        let Ok(mut watcher) = self.native.try_lock() else {
+            return (vec![], None, false);
+        };
+        let (changes, delay) = watcher.poll();
+        (changes, delay, watcher.take_overflow())
+    }
+}
+
 pub enum Message {
-    Index(u64, Vec<(String, PathBuf)>),
+    Editors(Vec<String>),
+    WatchError(PathBuf, String),
+    Index(u64, Vec<(String, PathBuf)>, HashMap<PathBuf, Vec<PathBuf>>),
     Details(u64, usize, PathBuf, Box<Info>, Marks, u64),
     Marks(u64, usize, PathBuf, Marks, u64),
     Sources(u64, Vec<(PathBuf, loupers_platform::VolumeInfo)>),
@@ -132,8 +227,17 @@ pub struct Library {
     pub enabled: bool,
     pub meta_busy: Arc<AtomicU64>,
     pub index_busy: Arc<AtomicU64>,
-    pub watcher: Option<loupers_platform::Monitor>,
-    pub tx: mpsc::Sender<Message>,
+    pub watcher: Option<Watching>,
+    pub watch_error: Option<String>,
+    pub editors: Vec<String>,
+    probes: Latest,
+    indexing: Latest,
+    reads: Latest,
+    updates: Latest,
+    marks: Latest,
+    pending_details: Arc<std::sync::Mutex<HashSet<usize>>>,
+    pending_marks: Arc<std::sync::Mutex<HashSet<usize>>>,
+    tx: mpsc::SyncSender<Message>,
     pub rx: mpsc::Receiver<Message>,
     index_gen: Arc<AtomicU64>,
     meta_gen: Arc<AtomicU64>,
@@ -147,18 +251,18 @@ pub struct Library {
 }
 impl Library {
     pub fn new(ctx: &Context, roots: &[PathBuf], saved: &[SavedSource], auto: bool) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let c = ctx.clone();
-        let mut watcher = if auto {
+        let (tx, rx) = mpsc::sync_channel(128);
+        let discover = tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = discover.send(Message::Editors(loupers_platform::editors()));
+            ready(&repaint);
+        });
+        let watcher = if auto {
             None
         } else {
-            loupers_platform::Monitor::new(move || ready(&c)).ok()
+            Watching::new(ctx, roots, tx.clone())
         };
-        if let Some(w) = &mut watcher {
-            for p in roots {
-                let _ = w.add(p);
-            }
-        }
         let mut root_states = HashMap::new();
         for p in roots {
             let state = saved
@@ -173,8 +277,17 @@ impl Library {
             root_states.insert(p.clone(), state);
         }
         let l = Self {
+            editors: vec![],
+            probes: Latest::default(),
+            indexing: Latest::default(),
+            reads: Latest::default(),
+            updates: Latest::default(),
+            marks: Latest::default(),
+            pending_details: Default::default(),
+            pending_marks: Default::default(),
             rules: exif_rules(),
             watcher,
+            watch_error: None,
             enabled: !auto,
             meta_busy: Arc::default(),
             index_busy: Arc::default(),
@@ -205,7 +318,7 @@ impl Library {
         let list = roots.to_vec();
         let tx = self.tx.clone();
         let c = ctx.clone();
-        std::thread::spawn(move || {
+        self.probes.submit(move || {
             let mut results = Vec::with_capacity(list.len());
             for p in list {
                 if n != gen.load(Ordering::Relaxed) {
@@ -227,14 +340,18 @@ impl Library {
         let mut dirs = roots.to_vec();
         let busy = self.index_busy.clone();
         busy.store(n, Ordering::Release);
-        std::thread::spawn(move || {
+        self.indexing.submit(move || {
             let mut seen = HashSet::new();
             let mut batch = vec![];
+            let mut children: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
             while let Some(p) = dirs.pop() {
+                if n != gen.load(Ordering::Relaxed) {
+                    return;
+                }
                 if !seen.insert(p.clone()) {
                     continue;
                 }
-                for f in fs::read_dir(p).into_iter().flatten().flatten() {
+                for f in fs::read_dir(&p).into_iter().flatten().flatten() {
                     if n != gen.load(Ordering::Relaxed) {
                         return;
                     }
@@ -244,6 +361,7 @@ impl Library {
                     }
                     let Ok(ty) = f.file_type() else { continue };
                     if ty.is_dir() {
+                        children.entry(p.clone()).or_default().push(path.clone());
                         dirs.push(path.clone())
                     } else if !ty.is_file() || !supported(&path) {
                         continue;
@@ -252,7 +370,12 @@ impl Library {
                 }
             }
             batch.sort();
-            let _ = tx.send(Message::Index(n, batch));
+            for v in children.values_mut() {
+                v.sort()
+            }
+            if n == gen.load(Ordering::Relaxed) {
+                let _ = tx.send(Message::Index(n, batch, children));
+            }
             let _ = busy.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed);
             ready(&ctx);
         });
@@ -263,6 +386,10 @@ impl Library {
     pub fn next_xmp_seq(&self) -> u64 {
         self.xmp_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
+    pub fn cancel_metadata(&self) {
+        self.meta_gen.fetch_add(1, Ordering::AcqRel);
+        self.meta_busy.store(0, Ordering::Release);
+    }
     pub fn metadata(&self, ctx: &Context, photos: &[Photo], only: Option<&HashSet<usize>>) {
         let rules = self.rules.clone();
         let gen = self.meta_gen.clone();
@@ -271,25 +398,47 @@ impl Library {
         } else {
             gen.load(Ordering::Relaxed)
         };
+        let pending = self.pending_details.clone();
+        let mut ids = pending.lock().unwrap();
+        if let Some(set) = only {
+            ids.extend(set);
+        } else {
+            ids.clear();
+            self.pending_marks.lock().unwrap().clear()
+        }
         let list: Vec<_> = photos
             .iter()
             .enumerate()
-            .filter(|(i, _)| only.is_none_or(|s| s.contains(i)))
+            .filter(|(i, _)| only.is_none() || ids.contains(i))
             .map(|(i, p)| (i, p.path.clone(), p.companions.first().cloned()))
             .collect();
+        drop(ids);
         let tx = self.tx.clone();
         if list.is_empty() {
-            self.meta_busy.store(0, Ordering::Release);
+            if only.is_none() {
+                self.meta_busy.store(0, Ordering::Release);
+            }
             return;
         }
         let c = ctx.clone();
         let busy = self.meta_busy.clone();
         let seq = self.xmp_seq.clone();
-        busy.store(n, Ordering::Release);
-        std::thread::spawn(move || {
+        let full = only.is_none();
+        if full {
+            busy.store(n, Ordering::Release);
+        }
+        (if only.is_some() {
+            &self.updates
+        } else {
+            &self.reads
+        })
+        .submit(move || {
             for (idx, (i, p, jpg)) in list.into_iter().enumerate() {
                 if n != gen.load(Ordering::Relaxed) {
                     return;
+                }
+                if !full {
+                    pending.lock().unwrap().remove(&i);
                 }
                 let read_seq = seq.load(Ordering::Acquire);
                 let marks = xmp::read(&p, &Host).unwrap_or_default();
@@ -309,7 +458,9 @@ impl Library {
                     ready(&c)
                 }
             }
-            let _ = busy.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed);
+            if full {
+                let _ = busy.compare_exchange(n, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
             ready(&c);
         });
     }
@@ -320,22 +471,27 @@ impl Library {
         let gen = self.meta_gen.clone();
         let n = gen.load(Ordering::Relaxed);
         let seq = self.xmp_seq.clone();
-        let list: Vec<_> = only
+        let pending = self.pending_marks.clone();
+        let mut ids = pending.lock().unwrap();
+        ids.extend(only);
+        let list: Vec<_> = ids
             .iter()
             .copied()
             .filter(|&i| i < photos.len())
             .map(|i| (i, photos[i].path.clone()))
             .collect();
+        drop(ids);
         if list.is_empty() {
             return;
         }
         let tx = self.tx.clone();
         let c = ctx.clone();
-        std::thread::spawn(move || {
+        self.marks.submit(move || {
             for (idx, (i, p)) in list.into_iter().enumerate() {
                 if n != gen.load(Ordering::Relaxed) {
                     return;
                 }
+                pending.lock().unwrap().remove(&i);
                 let read_seq = seq.load(Ordering::Acquire);
                 let marks = xmp::read(&p, &Host).unwrap_or_default();
                 if tx.send(Message::Marks(n, i, p, marks, read_seq)).is_err() {
@@ -357,7 +513,19 @@ impl Library {
         let mut probed = None;
         for msg in self.rx.try_iter() {
             match msg {
-                Message::Index(n, items) if n == self.index_gen.load(Ordering::Relaxed) => {
+                Message::WatchError(path, msg)
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|w| w.desired.contains(&path)) =>
+                {
+                    self.watch_error = Some(msg)
+                }
+                Message::Editors(names) => self.editors = names,
+                Message::Index(n, items, children)
+                    if n == self.index_gen.load(Ordering::Relaxed) =>
+                {
+                    self.children = children;
                     self.index = items
                 }
                 Message::Sources(n, list) if n == self.source_gen.load(Ordering::Relaxed) => {
@@ -540,20 +708,7 @@ pub fn root_tree(
         });
     })
     .body(|ui| {
-        let children = folders
-            .entry(p.into())
-            .or_insert_with(|| {
-                let mut v: Vec<_> = fs::read_dir(p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && visible(&e.path()))
-                    .map(|e| e.path())
-                    .collect();
-                v.sort();
-                v
-            })
-            .clone();
+        let children = folders.get(p).cloned().unwrap_or_default();
         for child in children {
             tree(ui, &child, current, folders, goto)
         }
@@ -583,20 +738,7 @@ pub fn tree(
         }
     })
     .body(|ui| {
-        let children = folders
-            .entry(p.into())
-            .or_insert_with(|| {
-                let mut v: Vec<_> = fs::read_dir(p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && visible(&e.path()))
-                    .map(|e| e.path())
-                    .collect();
-                v.sort();
-                v
-            })
-            .clone();
+        let children = folders.get(p).cloned().unwrap_or_default();
         for child in children {
             tree(ui, &child, current, folders, goto)
         }

@@ -4,6 +4,7 @@
 ))]
 compile_error!("select exactly one renderer");
 mod bench;
+mod browsing;
 mod chrome;
 mod icons;
 mod theme;
@@ -87,13 +88,14 @@ use textures::Textures;
 type Key = (PhotoId, DecodeTier);
 const THUMB: DecodeTier = DecodeTier::Thumb256;
 const PREVIEW: DecodeTier = DecodeTier::PreviewScreen;
+#[cfg(all(test, target_os = "macos"))]
 const SFNS: &str = "/System/Library/Fonts/SFNS.ttf";
 fn studio_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = fs::read(SFNS) {
+    if let Some(bytes) = loupers_platform::sfns() {
         fonts
             .font_data
-            .insert("Studio".into(), Arc::new(FontData::from_owned(bytes)));
+            .insert("Studio".into(), Arc::new(FontData::from_static(bytes)));
         fonts
             .families
             .get_mut(&FontFamily::Proportional)
@@ -214,6 +216,7 @@ fn main() -> eframe::Result {
     let mut workers = 4;
     let mut demosaic = false;
     let mut zoom_test = false;
+    let mut similarity = false;
     let mut read_only = false;
     while let Some(flag) = args.next() {
         match flag.to_str().unwrap_or_default() {
@@ -225,11 +228,11 @@ fn main() -> eframe::Result {
                 zoom_test = true
             }
             "--read-only" => read_only = true,
-            "--bench-scroll" => auto = true,
+            "--bench-scroll" => auto = true,"--bench-similarity"=>{auto=true;similarity=true},
             "--bench-out" => out = Some(PathBuf::from(args.next().expect("json path"))),
             "--workers" => workers = args.next().unwrap().to_str().unwrap().parse().unwrap(),
             _ => panic!(
-                "--folder DIR [--folder-b DIR] [--workers 4] [--bench-scroll | --bench-zoom] [--bench-out FILE] [--read-only] [--full-demosaic]"
+                "--folder DIR [--folder-b DIR] [--workers 4] [--bench-scroll | --bench-similarity | --bench-zoom] [--bench-out FILE] [--read-only] [--full-demosaic]"
             ),
         }
     }
@@ -267,7 +270,7 @@ fn main() -> eframe::Result {
     }
     if auto {
         assert!(
-            dirs.len() >= if zoom_test { 1 } else { 2 }
+            dirs.len() >= if zoom_test || similarity { 1 } else { 2 }
                 && out.is_some()
                 && dirs.iter().all(|d| d.is_dir()),
             "benchmark requires input directories and output"
@@ -297,7 +300,7 @@ fn main() -> eframe::Result {
             let wake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let signal = wake.clone();
             let pool = Pool::with_platform(
-                workers,
+                if similarity { 4 } else { workers },
                 move || {
                     if !signal.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         ready(&ctx)
@@ -316,14 +319,20 @@ fn main() -> eframe::Result {
                 pool,
                 wake,
                 auto,
-                (auto && !zoom_test)
-                    .then(|| bench::Bench::new(launch, entered, out.take().unwrap())),
+                (auto && !zoom_test).then(|| {
+                    bench::Bench::new(
+                        launch,
+                        entered,
+                        out.take().unwrap(),
+                        similarity.then_some(workers),
+                    )
+                }),
                 auto || read_only,
                 fonts,
             );
             app.demosaic = demosaic;
             if zoom_test {
-                app.zoom_run = Some(zoom::ZoomRun::new(&mut app, out.unwrap()))
+                app.browsing.zoom = out
             }
             Ok(Box::new(app))
         }),
@@ -372,7 +381,7 @@ struct App {
     ids: Vec<u64>,
     pool: Pool,
     wake: Arc<AtomicBool>,
-    ram: Ram,
+    ram: Arc<Ram>,
     textures: Textures,
     pending: HashSet<Key>,
     failed: HashSet<Key>,
@@ -392,7 +401,8 @@ struct App {
     scroll_to: Option<ScrollTo>,
     cols: usize,
     undo: Vec<loupers_platform::Batch>,
-    editors: Vec<String>,
+    browsing: browsing::Browsing,
+    similarity: review::Similarity,
     status: String,
     context_action: Option<actions::Action>,
     inspect: bool,
@@ -445,7 +455,7 @@ impl App {
             auto,
             files: vec![],
             ids: vec![],
-            ram: Ram::new(10 << 20),
+            ram: Arc::new(Ram::new(10 << 20)),
             textures: Textures::default(),
             pending: HashSet::new(),
             failed: HashSet::new(),
@@ -464,7 +474,8 @@ impl App {
             scroll_to: None,
             cols: 1,
             undo: vec![],
-            editors: loupers_platform::editors(),
+            browsing: Default::default(),
+            similarity: Default::default(),
             status: String::new(),
             context_action: None,
             inspect: false,
@@ -484,6 +495,8 @@ impl App {
             app.ensure_fonts()
         }
         app.folder(start);
+        #[cfg(test)]
+        app.wait_folder();
         app
     }
 
@@ -559,7 +572,9 @@ impl App {
         self.pending_watch.clear();
         self.invalidate();
         self.textures.clear();
-        self.ram.clear_all();
+        self.ram = Arc::new(Ram::new(10 << 20));
+        self.sensor = Default::default();
+        self.debounce.retain(&[]);
         self.failed.clear();
         self.full_deferred.clear();
         self.last_active_tile = None;
@@ -568,21 +583,21 @@ impl App {
         self.pan = Vec2::ZERO;
         self.filter = Filter::default();
         self.status.clear();
-        self.canonical_last = if p.as_os_str().is_empty() {
-            PathBuf::new()
-        } else {
-            p.canonicalize().unwrap_or_else(|_| p.clone())
-        };
+        self.canonical_last.clear();
+        self.browsing.cancel();
+        self.browsing.initial = true;
         self.settings.last = p;
+        self.lib.cancel_metadata();
         self.files.clear();
         self.ids.clear();
-        self.reload(&[]);
-        if self.bench.is_none() {
-            if let Some(&first) = self.order.first() {
-                self.select(first, Modifiers::NONE);
-                self.scroll_to = Some(ScrollTo::Center);
-            }
+        self.order.clear();
+        if self.review.open {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
+        self.review = Default::default();
+        self.similarity.clear();
+        self.reload(&[]);
         self.save();
     }
     fn save(&self) {
@@ -596,24 +611,6 @@ impl App {
     }
     fn in_current_folder(&self, p: &Path) -> bool {
         self.is_current_dir(p) || p.parent().is_some_and(|d| self.is_current_dir(d))
-    }
-    fn reload(&mut self, changes: &[PathBuf]) {
-        let root = self.settings.last.clone();
-        let next = if root.as_os_str().is_empty() {
-            vec![]
-        } else if !root.is_dir() {
-            if let Some(state) = self.lib.root_states.get_mut(&root) {
-                state.online = Some(false);
-            }
-            self.status = self.lang().offline_folder().into();
-            vec![]
-        } else {
-            scan(&root).unwrap_or_else(|e| {
-                self.status = e.to_string();
-                vec![]
-            })
-        };
-        self.apply_scan(next, changes);
     }
     pub(crate) fn apply_scan(&mut self, mut next: Vec<Photo>, changes: &[PathBuf]) {
         #[cfg(test)]
@@ -663,7 +660,8 @@ impl App {
                 if self.quick.photo == Some(j) {
                     quick_photo = Some(i)
                 }
-                if p.size == old.size
+                if !dir_changed
+                    && p.size == old.size
                     && p.modified == old.modified
                     && p.companions == old.companions
                     && p.companion_size == old.companion_size
@@ -694,6 +692,16 @@ impl App {
             }
             static NEXT: AtomicU64 = AtomicU64::new(1);
             ids.push(reuse.unwrap_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed)))
+        }
+        if self.ids != ids {
+            self.invalidate();
+            self.failed.clear();
+        }
+        if self.ids != ids && !structure {
+            if self.review.open {
+                self.toggle_review()
+            }
+            self.review.invalidate_similarity();
         }
         if structure {
             self.folder_gen = self.folder_gen.wrapping_add(1);
@@ -760,6 +768,10 @@ impl App {
     pub(crate) fn handle_watch_changes(&mut self, ctx: &Context, changes: Vec<PathBuf>) {
         if self.sheet.has_job() {
             self.pending_watch.extend(changes);
+            if self.pending_watch.len() > 4096 {
+                self.pending_watch.clear();
+                self.pending_watch.insert(self.settings.last.clone());
+            }
             return;
         }
         let mut merged = std::mem::take(&mut self.pending_watch);
@@ -767,19 +779,9 @@ impl App {
         if merged.is_empty() {
             return;
         }
-        if let Some(w) = &mut self.lib.watcher {
-            let mut missing_root = false;
-            for r in &self.settings.roots {
-                if !r.is_dir() {
-                    w.remove(r);
-                    missing_root = true;
-                }
-            }
-            if missing_root {
-                self.lib.probe_roots(ctx, &self.settings.roots);
-            }
+        if merged.iter().any(|p| self.settings.roots.contains(p)) {
+            self.lib.probe_roots(ctx, &self.settings.roots);
         }
-        self.lib.children.clear();
         if merged
             .iter()
             .any(|p| !matches!(ext(p).as_str(), "xmp" | "acr"))
@@ -864,7 +866,7 @@ impl App {
                 }
                 if was_online == Some(false) {
                     if let Some(w) = &mut self.lib.watcher {
-                        let _ = w.add(&path);
+                        w.add(&path);
                     }
                     self.lib.children.clear();
                     need_refresh = true;
@@ -900,10 +902,15 @@ impl App {
         }
     }
     fn background(&mut self, ctx: &Context) {
+        self.poll_root(ctx);
+        self.poll_folder();
         let write_seq = &self.photo_write_seq;
         let (dirty, probed) = self.lib.apply(&mut self.files, |p, read_seq| {
             write_seq.get(p).is_none_or(|&ws| read_seq >= ws)
         });
+        if let Some(e) = self.lib.watch_error.take() {
+            self.status = e;
+        }
         if dirty {
             self.reorder()
         }
@@ -917,11 +924,15 @@ impl App {
         }
         let mut incoming = Vec::new();
         if let Some(w) = &mut self.lib.watcher {
-            let (changes, delay) = w.poll();
+            let (changes, delay, overflow) = w.poll();
             if let Some(d) = delay {
                 ctx.request_repaint_after(d)
             }
             incoming = changes;
+            if overflow {
+                incoming.push(self.settings.last.clone());
+                self.lib.probe_roots(ctx, &self.settings.roots);
+            }
         }
         if !incoming.is_empty() {
             self.handle_watch_changes(ctx, incoming);
@@ -940,16 +951,15 @@ impl App {
             return;
         }
         if tier == THUMB {
-            if let Some(data) = self.ram.get(&k.0.to_string()) {
-                let w = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-                let h = (data.len() - 5) / 4 / w;
-                let source = match data[4] {
-                    1 => Source::Embedded,
-                    2 => Source::Companion,
-                    3 => Source::Half,
-                    _ => Source::Rendered,
-                };
-                self.textures.put_source(ctx, k, [w, h], &data[5..], source);
+            if let Some(frame) = loupers_media::cache::thumb(self.ram.as_ref(), k.0, false) {
+                let img = frame.image;
+                self.textures.put_source(
+                    ctx,
+                    k,
+                    [img.width as usize, img.height as usize],
+                    &img.rgba8,
+                    frame.source,
+                );
                 self.pending.remove(&k);
                 return;
             }
@@ -1105,6 +1115,32 @@ impl App {
                 }
             }
         }
+        let pressure = self.textures.full_bytes() > 0
+            || self.textures.uploading()
+            || Host
+                .process_rss_bytes()
+                .is_some_and(|rss| rss > 220_000_000);
+        if pressure {
+            let neighbor = self
+                .quick
+                .photo
+                .and_then(|i| self.order.iter().position(|&x| x == i))
+                .and_then(|pos| pos.checked_sub(1))
+                .map(|pos| self.ids[self.order[pos]]);
+            self.textures.retain_previews(|id| {
+                if neighbor == Some(id) {
+                    return true;
+                }
+                jobs.iter()
+                    .any(|&(i, t, p)| t == PREVIEW && p != Priority::Prefetch && self.ids[i] == id)
+            });
+        }
+        jobs.retain(|&(i, t, p)| {
+            !(p == Priority::Prefetch
+                && (pressure
+                    || self.files[i].size >= 64 << 20
+                    || (t == PREVIEW && self.files[i].raw && self.files[i].companions.is_empty())))
+        });
         let wanted: HashMap<_, _> = jobs
             .iter()
             .map(|&(i, t, p)| ((self.ids[i], t), p))
@@ -1113,20 +1149,21 @@ impl App {
             self.pending.remove(&k);
         }
         for (i, t, p) in jobs {
+            if t == THUMB && self.files[i].raw && self.pending.contains(&(self.ids[i], PREVIEW)) {
+                continue;
+            }
             self.request(ctx, i, t, p)
         }
     }
-    fn store_thumb(&mut self, ctx: &Context, id: PhotoId, img: &DecodedImage, source: Source) {
-        let mut b = Vec::with_capacity(img.rgba8.len() + 5);
-        b.extend(img.width.to_le_bytes());
-        b.push(match source {
-            Source::Embedded => 1,
-            Source::Companion => 2,
-            Source::Half => 3,
-            _ => 0,
-        });
-        b.extend(&img.rgba8);
-        self.ram.put(id.to_string(), b);
+    fn store_thumb(
+        &mut self,
+        ctx: &Context,
+        id: PhotoId,
+        img: &DecodedImage,
+        source: Source,
+        derived: bool,
+    ) {
+        loupers_media::cache::save_thumb(self.ram.as_ref(), id, img, source, derived);
         self.textures.put_source(
             ctx,
             (id, THUMB),
@@ -1179,7 +1216,18 @@ impl App {
             }
             let k = (j.id, j.tier);
             self.pending.remove(&k);
-            if grid_only && j.tier != THUMB {
+            if grid_only && j.tier == PREVIEW {
+                if let Ok(frame) = r {
+                    if !self.textures.has((j.id, THUMB)) {
+                        self.store_thumb(
+                            ctx,
+                            j.id,
+                            &downsample_rgba(&frame.image, 256),
+                            frame.source,
+                            true,
+                        );
+                    }
+                }
                 continue;
             }
             if j.tier == FULL && !full.contains(&j.id) {
@@ -1218,12 +1266,12 @@ impl App {
                         continue;
                     }
                     if j.tier == THUMB {
-                        self.store_thumb(ctx, j.id, &img, frame.source);
+                        self.store_thumb(ctx, j.id, &img, frame.source, false);
                         continue;
                     }
                     if j.tier == PREVIEW && !self.textures.has((j.id, THUMB)) {
                         let thumb = downsample_rgba(&img, 256);
-                        self.store_thumb(ctx, j.id, &thumb, frame.source);
+                        self.store_thumb(ctx, j.id, &thumb, frame.source, true);
                         self.pending.remove(&(j.id, THUMB));
                     }
                     self.textures.put_source(
@@ -1486,10 +1534,23 @@ fn culling_session() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(xmp::read(&root.join("B.JPG"), &Host).unwrap().rating, 3);
+    let drain = |app: &mut App| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.sheet.has_job() {
+            assert!(Instant::now() < deadline);
+            let _ = ctx.run(Default::default(), |ctx| {
+                app.poll_active_job(ctx);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.wait_folder();
+    };
     key(&mut app, K::Backspace, cmd);
+    drain(&mut app);
     assert!(app.files.is_empty());
     assert!(!root.join("A.JPG").exists());
     key(&mut app, K::Z, cmd);
+    drain(&mut app);
     assert_eq!(app.files.len(), 2);
     assert!(root.join("A.JPG").exists() && root.join("A.xmp").exists());
     assert!(!app.files[0].rejected);
@@ -2216,6 +2277,7 @@ mod browsing_tests {
         assert_eq!(a.quick.photo, Some(0));
         fs::remove_file(dir_a.path().join("0.jpg")).unwrap();
         a.reload(&[]);
+        a.wait_folder();
         assert!(!a.quick.is_open());
 
         // 5. Switching folder safely exits quick-look and clears FullRes state.
@@ -2224,6 +2286,7 @@ mod browsing_tests {
         a.quick.zoom = 0.;
         assert!(a.quick.is_open());
         a.folder(dir_b.path().into());
+        a.wait_folder();
         assert!(!a.quick.is_open());
     }
 
@@ -2391,10 +2454,12 @@ mod browsing_tests {
             &ctx,
             views::NavTarget::SearchHit(other_online.join("o.jpg")),
         );
+        app.wait_folder();
         assert_eq!(app.settings.last, other_online);
         assert_eq!(app.selection.focus, Some(0));
         let gone_hit = other_online.join("gone.jpg");
         app.navigate(&ctx, views::NavTarget::SearchHit(gone_hit));
+        app.wait_folder();
         assert_eq!(app.settings.last, other_online);
         assert_eq!(app.status, app.lang().missing());
 
@@ -2537,6 +2602,7 @@ mod browsing_tests {
             }
         };
         wait_probe(&mut app, Some(true));
+        app.wait_folder();
         let initial_reloads = app.reload_count;
         let saved_kind = app.lib.root_states[&mount].kind;
         let saved_vol = app.lib.root_states[&mount].volume.clone();
@@ -2547,6 +2613,7 @@ mod browsing_tests {
         fs::remove_dir_all(&mount).unwrap();
         assert_eq!(app.lib.root_states[&mount].online, Some(true));
         app.navigate(&ctx, views::NavTarget::Root(1));
+        app.wait_folder();
         assert_eq!(app.settings.last, mount);
         assert_eq!(app.active_root_index(), Some(1));
         assert_eq!(app.lib.root_states[&mount].online, Some(false));
@@ -2560,6 +2627,7 @@ mod browsing_tests {
         fs::write(mount.join("reconnected_b.dng"), b"dng-b").unwrap();
         app.lib.probe_roots(&ctx, &app.settings.roots);
         wait_probe(&mut app, Some(true));
+        app.wait_folder();
         assert_eq!(app.files.len(), 2);
         assert_eq!(app.files[0].name(), "reconnected_a.dng");
         assert!(app.reload_count > initial_reloads);

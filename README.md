@@ -52,6 +52,7 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 - **RAW inspection** — Preview, Grid quick look, Compare and Review prefer a suitable embedded JPEG, then a matched JPEG, then a half-size RAW within budget. The overlay shows the active source and decoded dimensions. `Z` inspects that source at `1:1`. If the budget is exceeded, the current preview stays visible when available.
 - **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, off-UI-thread batch XMP write-back with progress/cancel, and reversible Trash on macOS (`Cmd+Z`)
 - **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
+- The similarity scan runs in the background. It reuses unchanged photos in the current folder and regroups at 50%, 65%, 75% or 90% without decoding again. See the [10,000-photo benchmark](docs/PHASE2.md).
 - **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus background pre-flight collision-checked batch rename with reverse-order rollback on cancel/failure
 - **Native themes & bilingual UI** — Follow System / Dark / Light themes, built-in `English` & `简体中文`
 

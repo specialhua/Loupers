@@ -91,11 +91,66 @@ fn high_res(data: &[u8], o: u8) -> Option<DynamicImage> {
     }
     let rotation =
         Orientation::from_exif(o).or_else(|| reader().into_decoder().ok()?.orientation().ok());
-    let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, out)?);
-    if let Some(rotation) = rotation {
-        img.apply_orientation(rotation)
+    oriented(out, w, h, rotation.unwrap_or(Orientation::NoTransforms))
+}
+
+// A quarter turn via DynamicImage would allocate a second full RGBA frame.
+// Walk the permutation in place with just one visited bit per pixel.
+fn oriented(mut out: Vec<u8>, w: u32, h: u32, rotation: Orientation) -> Option<DynamicImage> {
+    use Orientation::*;
+    if matches!(
+        rotation,
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH
+    ) {
+        let (width, height) = (w as usize, h as usize);
+        let pixels = out.as_chunks_mut::<4>().0;
+        let mut seen = vec![0u64; pixels.len().div_ceil(64)];
+        for start in 0..pixels.len() {
+            if seen[start / 64] & (1 << (start % 64)) != 0 {
+                continue;
+            }
+            let mut i = start;
+            let mut pixel = pixels[i];
+            loop {
+                seen[i / 64] |= 1 << (i % 64);
+                let (x, y) = (i % width, i / width);
+                let row = if matches!(rotation, Rotate90 | Rotate90FlipH) {
+                    x
+                } else {
+                    width - 1 - x
+                };
+                let col = if matches!(rotation, Rotate90 | Rotate270FlipH) {
+                    height - 1 - y
+                } else {
+                    y
+                };
+                i = row * height + col;
+                std::mem::swap(&mut pixels[i], &mut pixel);
+                if i == start {
+                    break;
+                }
+            }
+        }
+        return Some(DynamicImage::ImageRgba8(image::RgbaImage::from_raw(
+            h, w, out,
+        )?));
     }
+    let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, out)?);
+    img.apply_orientation(rotation);
     Some(img)
+}
+#[test]
+fn jpeg_orientation_matches_reference() {
+    for (w, h) in [(1, 7), (5, 3), (4, 4), (8, 11)] {
+        for o in 1..=8 {
+            let rotation = Orientation::from_exif(o).unwrap();
+            let data: Vec<_> = (0..w * h * 4).map(|i| i as u8).collect();
+            let mut expected =
+                DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, data.clone()).unwrap());
+            expected.apply_orientation(rotation);
+            assert_eq!(oriented(data, w, h, rotation).unwrap(), expected);
+        }
+    }
 }
 
 fn resized(mut img: DynamicImage, n: u32) -> DecodedImage {
@@ -315,6 +370,46 @@ impl MediaDecoder for Decoder {
         detail(p, None, None, None, None).map(|f| f.image)
     }
 }
+fn preview(
+    path: &Path,
+    n: u32,
+    platform: Option<&dyn Thumbnail>,
+    pair: Option<&Path>,
+) -> Result<Frame, String> {
+    let ext = catalog::ext(path);
+    let raw = catalog::RAW.contains(&ext.as_str());
+    if n == 256 {
+        if let Some(img) = fast::small(path) {
+            return Ok(Frame::new(
+                resized(img, n),
+                if raw {
+                    Source::Embedded
+                } else {
+                    Source::Rendered
+                },
+            ));
+        }
+        if raw {
+            if let Some(img) = pair.and_then(fast::small) {
+                return Ok(Frame::new(resized(img, n), Source::Companion));
+            }
+        }
+    }
+    if raw {
+        return raw_preview(path, Some(n), pair);
+    }
+    let embedded = matches!(ext.as_str(), "tif" | "tiff")
+        .then(|| {
+            let (data, o) = extract::embedded(path).ok()?;
+            Some(resized(fast::bytes(&data?, n, o)?, n))
+        })
+        .flatten();
+    embedded
+        .or_else(|| platform?.scaled(path, n).ok())
+        .map(Ok)
+        .unwrap_or_else(|| load(path, Some(n)))
+        .map(|img| Frame::new(img, Source::Rendered))
+}
 pub type Output = (Job, Result<Frame, String>);
 pub struct Pool {
     pub embedded_full: Arc<AtomicU64>,
@@ -355,7 +450,6 @@ impl Pool {
                             DecodeTier::PreviewScreen => 1536,
                             DecodeTier::FullRes => 0,
                         };
-                        let ext = catalog::ext(&j.path);
                         let r = if n == 0 {
                             let before = stats.embedded_full.load(Ordering::Relaxed);
                             let res = detail(
@@ -370,33 +464,8 @@ impl Pool {
                                 embedded.fetch_add(after - before, Ordering::Relaxed);
                             }
                             res
-                        } else if catalog::RAW.contains(&ext.as_str()) {
-                            if n == 256 && ext == "raf" {
-                                fast::small(&j.path)
-                                    .map(|im| Ok(Frame::new(resized(im, n), Source::Embedded)))
-                                    .unwrap_or_else(|| {
-                                        raw_preview(&j.path, Some(n), j.companion.as_deref())
-                                    })
-                            } else {
-                                raw_preview(&j.path, Some(n), j.companion.as_deref())
-                            }
                         } else {
-                            let small = (n == 256)
-                                .then(|| fast::small(&j.path))
-                                .flatten()
-                                .map(|im| resized(im, n));
-                            let embedded = matches!(ext.as_str(), "tif" | "tiff")
-                                .then(|| {
-                                    let (data, o) = extract::embedded(&j.path).ok()?;
-                                    Some(resized(fast::bytes(&data?, n, o)?, n))
-                                })
-                                .flatten();
-                            small
-                                .or(embedded)
-                                .or_else(|| platform.as_ref()?.scaled(&j.path, n).ok())
-                                .map(Ok)
-                                .unwrap_or_else(|| load(&j.path, Some(n)))
-                                .map(|img| Frame::new(img, Source::Rendered))
+                            preview(&j.path, n, platform.as_deref(), j.companion.as_deref())
                         };
                         if q.finish(&j) {
                             if tx.send((j, r)).is_err() {

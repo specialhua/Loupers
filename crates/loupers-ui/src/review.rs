@@ -15,6 +15,59 @@ impl Default for Camera {
         }
     }
 }
+use loupers_media::similar::{Index, Input, Options};
+#[derive(Default)]
+pub struct Similarity {
+    worker: library::Latest,
+    index: Arc<std::sync::Mutex<Index>>,
+}
+impl Similarity {
+    pub fn clear(&mut self) {
+        self.index = Default::default()
+    }
+    pub fn run(
+        &self,
+        app: &App,
+        workers: usize,
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicU64>,
+        finish: impl FnOnce(Option<Graph>, usize) + Send + 'static,
+    ) {
+        let list: Vec<_> = app
+            .files
+            .iter()
+            .zip(&app.ids)
+            .map(|(p, &id)| Input::new(id, p))
+            .collect();
+        let ctx = app.ctx.clone();
+        let q = app.pool.queue.clone();
+        let cache = app.ram.clone();
+        let index = self.index.clone();
+        self.worker.submit(move || {
+            let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+            let graph = index.scan(
+                &list,
+                Options {
+                    workers,
+                    host: &Host,
+                    stop: &stop,
+                    foreground: Some(&q),
+                    thumbnails: Some(cache.as_ref()),
+                },
+                |i| {
+                    done.store(i as u64, Ordering::Relaxed);
+                    if i % 32 == 0 {
+                        ready(&ctx)
+                    }
+                },
+            );
+            let extracted = index.extracted;
+            drop(index);
+            finish(graph, extracted);
+            ready(&ctx);
+        })
+    }
+}
 struct Scan {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicU64>,
@@ -40,6 +93,11 @@ pub struct Review {
     manual: bool,
 }
 impl Review {
+    pub fn invalidate_similarity(&mut self) {
+        self.scan = None;
+        self.graph = None;
+    }
+
     fn camera(&self, i: usize) -> Camera {
         self.cameras
             .get(&if self.independent { i } else { usize::MAX })
@@ -209,7 +267,7 @@ impl App {
             .add_enabled(!self.files.is_empty(), Button::new(l.find()))
             .clicked()
         {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
             let stop = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicU64::new(0));
             self.review = Review {
@@ -220,17 +278,9 @@ impl App {
                 }),
                 ..Default::default()
             };
-            let files = self.files.clone();
-            let ctx = self.ctx.clone();
-            std::thread::spawn(move || {
-                if let Some(g) = loupers_media::similar::detect(&files, &Host, &stop, |i| {
-                    done.store(i as u64, Ordering::Relaxed);
-                    if i % 8 == 0 {
-                        ctx.request_repaint()
-                    }
-                }) {
+            self.similarity.run(self, 2, stop, done, move |graph, _| {
+                if let Some(g) = graph {
                     let _ = tx.send(g);
-                    ctx.request_repaint()
                 }
             });
             ui.memory_mut(|m| m.close_popup());

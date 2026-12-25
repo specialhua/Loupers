@@ -29,9 +29,10 @@ pub struct Bench {
     sleep: f64,
     result: Value,
     idle_frames: u32,
+    similarity: Option<Trials>,
 }
 impl Bench {
-    pub fn new(launch: f64, entered: f64, out: PathBuf) -> Self {
+    pub fn new(launch: f64, entered: f64, out: PathBuf, similarity: Option<usize>) -> Self {
         Self {
             launch,
             out,
@@ -43,6 +44,7 @@ impl Bench {
             sleep: 0.,
             result: json!({"to_main_ms":(entered-launch)*1000.,"to_app_ms":(epoch()-launch)*1000.}),
             idle_frames: 0,
+            similarity: similarity.map(Trials::new),
         }
     }
     pub fn render_time(&mut self, previous: Option<f32>, paced: f64) {
@@ -65,7 +67,7 @@ impl Bench {
     }
     pub fn tick(&mut self, ctx: &Context, a: &mut App, now: Instant, dt: f64, end: bool) {
         let q = a.pool.queue.counts();
-        let settled = a.pending.is_empty() && q.active == 0;
+        let settled = !a.browsing.busy() && a.pending.is_empty() && q.active == 0;
         let scans_done = a.lib.meta_busy.load(Ordering::Acquire) == 0
             && a.lib.index_busy.load(Ordering::Acquire) == 0;
         let r = &mut self.result;
@@ -79,6 +81,9 @@ impl Bench {
                 ready(ctx)
             }
             Phase::Settle => {
+                if a.browsing.busy() {
+                    return;
+                }
                 if r.get("first_frame_ms").is_none() {
                     r["first_frame_ms"] = json!((epoch() - self.launch) * 1000.);
                     r["paired"] =
@@ -91,6 +96,9 @@ impl Bench {
                     });
                 }
                 if settled {
+                    if let Some(t) = &mut self.similarity {
+                        t.start(a);
+                    }
                     self.phase = Phase::Scroll;
                     self.offset = 48.;
                     ready(ctx)
@@ -99,7 +107,14 @@ impl Bench {
             Phase::Scroll => {
                 self.frames.push(dt);
                 self.updates.push(now.elapsed().as_secs_f64() * 1000.);
-                if end {
+                if let Some(t) = &mut self.similarity {
+                    self.offset = if end { 0. } else { self.offset + 48. };
+                    if t.tick(a, r, &mut self.frames) {
+                        std::fs::write(&self.out, serde_json::to_vec(r).unwrap()).unwrap();
+                        self.phase = Phase::Done;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                } else if end {
                     self.phase = Phase::Quiet
                 } else {
                     self.offset += 48.
@@ -213,4 +228,98 @@ fn snapshot(a: &App) -> Value {
         "discarded_stale":q.discarded_stale,
         "active":q.active
     })
+}
+
+// Use the normal wgpu grid and scheduler while timing the same scan as Review.
+struct Trials {
+    workers: usize,
+    phase: usize,
+    since: Instant,
+    cancel: Option<Instant>,
+    done: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    rx: Option<mpsc::Receiver<(Instant, Option<burst::Graph>, usize)>>,
+}
+impl Trials {
+    fn new(workers: usize) -> Self {
+        Self {
+            workers: workers.clamp(2, 4),
+            phase: 0,
+            since: Instant::now(),
+            cancel: None,
+            done: Arc::default(),
+            stop: Arc::default(),
+            rx: None,
+        }
+    }
+    fn start(&mut self, a: &App) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.rx = Some(rx);
+        self.cancel = None;
+        self.done.store(0, Ordering::Relaxed);
+        self.stop.store(false, Ordering::Relaxed);
+        self.since = Instant::now();
+        a.similarity.run(
+            a,
+            self.workers,
+            self.stop.clone(),
+            self.done.clone(),
+            move |graph, n| {
+                let _ = tx.send((Instant::now(), graph, n));
+            },
+        );
+    }
+    fn tick(&mut self, a: &mut App, r: &mut Value, frames: &mut Vec<f64>) -> bool {
+        if matches!(self.phase, 0 | 4)
+            && self.cancel.is_none()
+            && self.done.load(Ordering::Relaxed) >= 32
+        {
+            self.cancel = Some(Instant::now());
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        let (end, graph, n) = match self.rx.as_ref().unwrap().try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(_) => panic!("scan aborted"),
+        };
+        if matches!(self.phase, 0 | 4) {
+            r["workers"] = json!(self.workers);
+            r[if self.phase == 0 {
+                "cancel_ms"
+            } else {
+                "incremental_cancel_ms"
+            }] = json!(self
+                .cancel
+                .filter(|_| graph.is_none())
+                .map(|t| (end - t).as_secs_f64() * 1000.));
+            if self.phase == 4 {
+                return true;
+            }
+            a.similarity.clear();
+            a.ram.clear_all();
+        } else {
+            let graph = graph.unwrap();
+            let key = match self.phase {
+                1 => "full",
+                2 => "incremental",
+                _ => "changed",
+            };
+            let mut row = json!({"ms":(end-self.since).as_secs_f64()*1000.,"extractions":n,"errors":graph.errors,"frames":frames.len(),"slow":frames.iter().filter(|&&dt|dt>33.3).count(),"peak_rss":usage().1,"current_rss":Host.process_rss_bytes(),"physical_footprint":loupers_platform::physical_footprint()});
+            for pct in [50, 65, 75, 90] {
+                row[pct.to_string()] = json!(graph.groups(pct));
+            }
+            r[key] = row;
+
+            if self.phase == 2 {
+                // Simulate invalidations without touching the input directory.
+                for id in a.ids.iter_mut().step_by(100) {
+                    *id |= 1 << 63;
+                }
+            }
+        }
+        frames.clear();
+        self.phase += 1;
+        self.start(a);
+        false
+    }
 }

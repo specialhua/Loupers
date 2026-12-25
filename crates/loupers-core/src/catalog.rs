@@ -113,10 +113,16 @@ fn stem(p: &Path) -> String {
         .to_lowercase()
 }
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Photo>> {
+    scan_until(dir, || false)
+}
+pub fn scan_until(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<Vec<Photo>> {
     let mut paths = Vec::new();
     let mut paired: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut raws = HashSet::new();
     for e in fs::read_dir(dir)? {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let e = e?;
         let p = e.path();
         if !visible(&p) || !supported(&p) || !e.file_type()?.is_file() {
@@ -134,6 +140,9 @@ pub fn scan(dir: &Path) -> std::io::Result<Vec<Photo>> {
     paths.sort();
     let mut out = vec![];
     for path in paths {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let ty = ext(&path);
         let raw = RAW.contains(&ty.as_str());
         if COMPANION.contains(&ty.as_str()) && raws.contains(&stem(&path)) {

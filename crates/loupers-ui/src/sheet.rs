@@ -137,7 +137,13 @@ impl PreflightState {
     }
 }
 
+type TrashResult = (Option<loupers_platform::Batch>, Result<(), String>);
 enum ActiveJob {
+    Trash {
+        undo: bool,
+        stop: Arc<AtomicBool>,
+        worker: std::thread::JoinHandle<TrashResult>,
+    },
     Copy {
         stop: Arc<AtomicBool>,
         progress: Arc<Mutex<Progress>>,
@@ -161,12 +167,16 @@ enum ActiveJob {
 impl ActiveJob {
     fn stop(&self) -> &Arc<AtomicBool> {
         match self {
-            Self::Copy { stop, .. } | Self::Xmp { stop, .. } | Self::Rename { stop, .. } => stop,
+            Self::Trash { stop, .. }
+            | Self::Copy { stop, .. }
+            | Self::Xmp { stop, .. }
+            | Self::Rename { stop, .. } => stop,
         }
     }
 
     fn is_finished(&self) -> bool {
         match self {
+            Self::Trash { worker, .. } => worker.is_finished(),
             Self::Copy { worker, .. } => worker.is_finished(),
             Self::Xmp { worker, .. } => worker.is_finished(),
             Self::Rename { worker, .. } => worker.is_finished(),
@@ -176,6 +186,9 @@ impl ActiveJob {
     fn join_on_drop(self) {
         self.stop().store(true, Ordering::Release);
         match self {
+            Self::Trash { worker, .. } => {
+                let _ = worker.join();
+            }
             Self::Copy { worker, .. } => {
                 let _ = worker.join();
             }
@@ -579,6 +592,7 @@ impl App {
         let l = self.lang();
         if folder == self.settings.last {
             if let Some(next) = scanned {
+                self.browsing.cancel();
                 self.apply_scan(next, &[]);
             } else {
                 self.reload(&[]);
@@ -616,6 +630,31 @@ impl App {
         };
     }
 
+    pub(super) fn start_trash(
+        &mut self,
+        files: Vec<Photo>,
+        batch: Option<loupers_platform::Batch>,
+    ) {
+        let undo = batch.is_some();
+        let worker = std::thread::spawn(move || {
+            if let Some(mut batch) = batch {
+                return match batch.restore() {
+                    Ok(()) => (None, Ok(())),
+                    Err(e) => (Some(batch), Err(e)),
+                };
+            }
+            let paths = files.iter().flat_map(Photo::bundle).collect();
+            let mut batch = loupers_platform::Batch::default();
+            let result = batch.move_files(paths);
+            ((!batch.is_empty()).then_some(batch), result)
+        });
+        self.sheet.job = Some(ActiveJob::Trash {
+            undo,
+            worker,
+            stop: Arc::default(),
+        });
+        self.ctx.request_repaint();
+    }
     pub fn poll_active_job(&mut self, ctx: &Context) -> bool {
         let l = self.lang();
         let Some(job) = &self.sheet.job else {
@@ -627,6 +666,21 @@ impl App {
         }
         if job.is_finished() {
             match self.sheet.job.take().unwrap() {
+                ActiveJob::Trash { worker, undo, .. } => {
+                    self.status = match worker.join() {
+                        Ok((batch, result)) => {
+                            if let Some(b) = batch {
+                                self.undo.push(b)
+                            }
+                            match result {
+                                Ok(()) => if undo { l.restored() } else { l.trashed() }.into(),
+                                Err(e) => e,
+                            }
+                        }
+                        Err(_) => l.failed().into(),
+                    };
+                    self.reload(&[]);
+                }
                 ActiveJob::Copy { worker, .. } => {
                     self.status = match worker.join() {
                         Ok(Ok(p)) => format!(
@@ -655,6 +709,10 @@ impl App {
         }
         let cancelling = job.stop().load(Ordering::Acquire);
         Modal::new(Id::new("progress")).show(ctx, |ui| match job {
+            ActiveJob::Trash { undo, .. } => {
+                ui.heading(if *undo { l.undo() } else { l.trash() });
+                ui.spinner();
+            }
             ActiveJob::Copy {
                 progress,
                 total,
@@ -1471,6 +1529,7 @@ mod m31_tests {
         let ext_file = app.settings.last.join("external_added.RAF");
         fs::write(&ext_file, &raw_bytes).unwrap();
         app.handle_watch_changes(&ctx, vec![ext_file]);
+        app.wait_folder();
         assert_eq!(app.reload_count, initial_reloads + 1);
         assert_eq!(app.files.len(), 41);
     }
