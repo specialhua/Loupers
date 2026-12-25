@@ -59,7 +59,7 @@ impl App {
             ViewMode::Review
         } else if !self.settings.compact {
             ViewMode::Grid
-        } else if (2..=4).contains(&self.selection.ids.len()) {
+        } else if (2..=4).contains(&self.browse.selection.ids.len()) {
             ViewMode::PreviewCompare
         } else {
             ViewMode::Preview
@@ -332,7 +332,7 @@ fn main() -> eframe::Result {
             );
             app.demosaic = demosaic;
             if zoom_test {
-                app.browsing.zoom = out
+                app.browse.loader.zoom = out
             }
             Ok(Box::new(app))
         }),
@@ -363,22 +363,21 @@ mod sheet;
 mod views;
 use i18n::*;
 const FULL: DecodeTier = DecodeTier::FullRes;
-struct App {
-    sensor: sensor::Inspection,
-    zoom_run: Option<zoom::ZoomRun>,
-    debounce: zoom::Debounce,
-    sheet: sheet::Sheet,
-    review: review::Review,
-    quick: QuickLook,
-    grid_ignore_scroll: bool,
-    #[cfg(test)]
-    grid_offset: f32,
-    fonts: Option<FontDefinitions>,
-    ctx: Context,
-    settings: Settings,
+struct BrowseState {
     lib: Library,
     files: Vec<Photo>,
     ids: Vec<u64>,
+    selection: Selection,
+    filter: Filter,
+    order: Vec<usize>,
+    folder_gen: u64,
+    canonical_last: PathBuf,
+    pending_watch: HashSet<PathBuf>,
+    pending_sources: Option<Vec<(PathBuf, loupers_platform::VolumeInfo)>>,
+    loader: browsing::Browsing,
+    scroll_to: Option<ScrollTo>,
+}
+struct DecodeState {
     pool: Pool,
     wake: Arc<AtomicBool>,
     ram: Arc<Ram>,
@@ -387,9 +386,35 @@ struct App {
     failed: HashSet<Key>,
     full_deferred: HashSet<PhotoId>,
     last_active_tile: Option<PhotoId>,
-    selection: Selection,
-    filter: Filter,
-    order: Vec<usize>,
+    sensor: sensor::Inspection,
+    debounce: zoom::Debounce,
+}
+impl DecodeState {
+    fn invalidate(&mut self) {
+        self.pool.queue.advance();
+        self.pending.clear()
+    }
+}
+#[derive(Default)]
+struct TaskState {
+    sheet: sheet::Sheet,
+    similarity: review::Similarity,
+    undo: Vec<loupers_platform::Batch>,
+    photo_write_seq: HashMap<PathBuf, u64>,
+}
+struct App {
+    tasks: TaskState,
+    decode: DecodeState,
+    browse: BrowseState,
+    zoom_run: Option<zoom::ZoomRun>,
+    review: review::Review,
+    quick: QuickLook,
+    grid_ignore_scroll: bool,
+    #[cfg(test)]
+    grid_offset: f32,
+    fonts: Option<FontDefinitions>,
+    ctx: Context,
+    settings: Settings,
     zoom: f32,
     pan: Vec2,
     hud: bool,
@@ -398,21 +423,12 @@ struct App {
     bench: Option<bench::Bench>,
     auto: bool,
     sidebar: bool,
-    scroll_to: Option<ScrollTo>,
     cols: usize,
-    undo: Vec<loupers_platform::Batch>,
-    browsing: browsing::Browsing,
-    similarity: review::Similarity,
     status: String,
     context_action: Option<actions::Action>,
     inspect: bool,
     read_only: bool,
     demosaic: bool,
-    folder_gen: u64,
-    canonical_last: PathBuf,
-    photo_write_seq: HashMap<PathBuf, u64>,
-    pending_watch: HashSet<PathBuf>,
-    pending_sources: Option<Vec<(PathBuf, loupers_platform::VolumeInfo)>>,
     #[cfg(test)]
     reload_count: usize,
     #[cfg(test)]
@@ -437,10 +453,34 @@ impl App {
         );
         let start = settings.last.clone();
         let mut app = App {
-            sensor: Default::default(),
+            tasks: Default::default(),
+            decode: DecodeState {
+                pool,
+                wake,
+                ram: Arc::new(Ram::new(10 << 20)),
+                textures: Textures::default(),
+                pending: HashSet::new(),
+                failed: HashSet::new(),
+                full_deferred: HashSet::new(),
+                last_active_tile: None,
+                sensor: Default::default(),
+                debounce: Default::default(),
+            },
+            browse: BrowseState {
+                lib,
+                files: vec![],
+                ids: vec![],
+                selection: Selection::default(),
+                filter: Filter::default(),
+                order: vec![],
+                folder_gen: 0,
+                canonical_last: PathBuf::new(),
+                pending_watch: HashSet::new(),
+                pending_sources: None,
+                loader: Default::default(),
+                scroll_to: None,
+            },
             zoom_run: None,
-            debounce: Default::default(),
-            sheet: Default::default(),
             review: Default::default(),
             quick: Default::default(),
             grid_ignore_scroll: false,
@@ -449,21 +489,7 @@ impl App {
             fonts: Some(fonts),
             settings,
             ctx,
-            lib,
-            pool,
-            wake,
             auto,
-            files: vec![],
-            ids: vec![],
-            ram: Arc::new(Ram::new(10 << 20)),
-            textures: Textures::default(),
-            pending: HashSet::new(),
-            failed: HashSet::new(),
-            full_deferred: HashSet::new(),
-            last_active_tile: None,
-            selection: Selection::default(),
-            filter: Filter::default(),
-            order: vec![],
             zoom: 1.,
             pan: Vec2::ZERO,
             hud: false,
@@ -471,21 +497,12 @@ impl App {
             last: Instant::now(),
             bench,
             sidebar: true,
-            scroll_to: None,
             cols: 1,
-            undo: vec![],
-            browsing: Default::default(),
-            similarity: Default::default(),
             status: String::new(),
             context_action: None,
             inspect: false,
             read_only,
             demosaic: false,
-            folder_gen: 0,
-            canonical_last: PathBuf::new(),
-            photo_write_seq: HashMap::new(),
-            pending_watch: HashSet::new(),
-            pending_sources: None,
             #[cfg(test)]
             reload_count: 0,
             #[cfg(test)]
@@ -500,10 +517,6 @@ impl App {
         app
     }
 
-    fn invalidate(&mut self) {
-        self.pool.queue.advance();
-        self.pending.clear()
-    }
     fn switch(&mut self, i: usize) {
         self.folder(self.settings.roots[i].clone())
     }
@@ -512,10 +525,11 @@ impl App {
             return;
         }
         let target = self
+            .browse
             .selection
             .focus
-            .filter(|i| self.order.contains(i))
-            .or_else(|| self.order.first().copied());
+            .filter(|i| self.browse.order.contains(i))
+            .or_else(|| self.browse.order.first().copied());
         if let Some(i) = target {
             self.quick.photo = Some(i);
             self.quick.zoom = 1.;
@@ -530,14 +544,15 @@ impl App {
         }
         self.quick = QuickLook::default();
         self.grid_ignore_scroll = true;
-        self.textures.release_full(&[]);
-        self.debounce.retain(&[]);
+        self.decode.textures.release_full(&[]);
+        self.decode.debounce.retain(&[]);
         for k in self
+            .decode
             .pool
             .queue
             .prune(|_, t| (t == THUMB).then_some(Priority::Visible))
         {
-            self.pending.remove(&k);
+            self.decode.pending.remove(&k);
         }
         self.ctx.request_repaint();
     }
@@ -545,58 +560,60 @@ impl App {
         let Some(cur) = self.quick.photo else {
             return;
         };
-        let Some(pos) = self.order.iter().position(|&x| x == cur) else {
+        let Some(pos) = self.browse.order.iter().position(|&x| x == cur) else {
             self.close_quick_look();
             return;
         };
-        let next_pos = pos.saturating_add_signed(delta).min(self.order.len() - 1);
-        let next = self.order[next_pos];
+        let next_pos = pos
+            .saturating_add_signed(delta)
+            .min(self.browse.order.len() - 1);
+        let next = self.browse.order[next_pos];
         if next != cur {
             self.quick.photo = Some(next);
             self.quick.zoom = 1.;
             self.quick.pan = Vec2::ZERO;
             self.quick.ignore_scroll = true;
-            self.textures.release_full(&[]);
-            self.debounce.retain(&[]);
+            self.decode.textures.release_full(&[]);
+            self.decode.debounce.retain(&[]);
             self.ctx.request_repaint();
         }
     }
     fn folder(&mut self, p: PathBuf) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
         self.close_quick_look();
-        self.sheet.close_mode();
-        self.folder_gen = self.folder_gen.wrapping_add(1);
-        self.photo_write_seq.clear();
-        self.pending_watch.clear();
-        self.invalidate();
-        self.textures.clear();
-        self.ram = Arc::new(Ram::new(10 << 20));
-        self.sensor = Default::default();
-        self.debounce.retain(&[]);
-        self.failed.clear();
-        self.full_deferred.clear();
-        self.last_active_tile = None;
-        self.selection = Selection::default();
+        self.tasks.sheet.close_mode();
+        self.browse.folder_gen = self.browse.folder_gen.wrapping_add(1);
+        self.tasks.photo_write_seq.clear();
+        self.browse.pending_watch.clear();
+        self.decode.invalidate();
+        self.decode.textures.clear();
+        self.decode.ram = Arc::new(Ram::new(10 << 20));
+        self.decode.sensor = Default::default();
+        self.decode.debounce.retain(&[]);
+        self.decode.failed.clear();
+        self.decode.full_deferred.clear();
+        self.decode.last_active_tile = None;
+        self.browse.selection = Selection::default();
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
-        self.filter = Filter::default();
+        self.browse.filter = Filter::default();
         self.status.clear();
-        self.canonical_last.clear();
-        self.browsing.cancel();
-        self.browsing.initial = true;
+        self.browse.canonical_last.clear();
+        self.browse.loader.cancel();
+        self.browse.loader.initial = true;
         self.settings.last = p;
-        self.lib.cancel_metadata();
-        self.files.clear();
-        self.ids.clear();
-        self.order.clear();
+        self.browse.lib.cancel_metadata();
+        self.browse.files.clear();
+        self.browse.ids.clear();
+        self.browse.order.clear();
         if self.review.open {
             self.ctx
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
         self.review = Default::default();
-        self.similarity.clear();
+        self.tasks.similarity.clear();
         self.reload(&[]);
         self.save();
     }
@@ -607,7 +624,7 @@ impl App {
     }
     fn is_current_dir(&self, p: &Path) -> bool {
         !self.settings.last.as_os_str().is_empty()
-            && (p == self.settings.last || p == self.canonical_last)
+            && (p == self.settings.last || p == self.browse.canonical_last)
     }
     fn in_current_folder(&self, p: &Path) -> bool {
         self.is_current_dir(p) || p.parent().is_some_and(|d| self.is_current_dir(d))
@@ -624,6 +641,7 @@ impl App {
             .filter_map(|p| p.file_name())
             .collect();
         let prev: HashMap<&Path, usize> = self
+            .browse
             .files
             .iter()
             .enumerate()
@@ -633,7 +651,7 @@ impl App {
         let mut quick_photo = None;
         let mut ids = Vec::with_capacity(next.len());
         let mut changed = HashSet::new();
-        let mut structure = next.len() != self.files.len() || changes.is_empty();
+        let mut structure = next.len() != self.browse.files.len() || changes.is_empty();
         for (i, p) in next.iter_mut().enumerate() {
             let mut reuse = None;
             let path_changed = p
@@ -641,20 +659,20 @@ impl App {
                 .file_name()
                 .is_some_and(|n| changed_names.contains(n));
             if let Some(&j) = prev.get(p.path.as_path()) {
-                let old = &self.files[j];
+                let old = &self.browse.files[j];
                 p.rejected = old.rejected;
                 p.info = old.info.clone();
                 p.marks = old.marks.clone();
                 if j != i {
                     structure = true
                 }
-                if self.selection.ids.contains(&j) {
+                if self.browse.selection.ids.contains(&j) {
                     selection.ids.insert(i);
                 }
-                if self.selection.focus == Some(j) {
+                if self.browse.selection.focus == Some(j) {
                     selection.focus = Some(i)
                 }
-                if self.selection.anchor == Some(j) {
+                if self.browse.selection.anchor == Some(j) {
                     selection.anchor = Some(i)
                 }
                 if self.quick.photo == Some(j) {
@@ -672,7 +690,7 @@ impl App {
                     // Our lossless rendered-image writes already updated size and mtime.
                     && (!path_changed || (!p.raw && self.review.take_write(j)))
                 {
-                    reuse = Some(self.ids[j])
+                    reuse = Some(self.browse.ids[j])
                 }
             } else {
                 structure = true
@@ -694,27 +712,27 @@ impl App {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             ids.push(reuse.unwrap_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed)))
         }
-        if self.ids != ids {
-            self.invalidate();
-            self.failed.clear();
+        if self.browse.ids != ids {
+            self.decode.invalidate();
+            self.decode.failed.clear();
         }
-        if self.ids != ids && !structure {
+        if self.browse.ids != ids && !structure {
             if self.review.open {
                 self.toggle_review()
             }
             self.review.invalidate_similarity();
         }
         if structure {
-            self.folder_gen = self.folder_gen.wrapping_add(1);
-            self.sheet.invalidate_preflight();
+            self.browse.folder_gen = self.browse.folder_gen.wrapping_add(1);
+            self.tasks.sheet.invalidate_preflight();
             if self.review.open {
                 self.ctx
                     .send_viewport_cmd(ViewportCommand::Fullscreen(false))
             }
             self.review = Default::default();
         }
-        self.ids = ids;
-        self.files = next;
+        self.browse.ids = ids;
+        self.browse.files = next;
         if self.fonts.is_some()
             && (self
                 .settings
@@ -722,13 +740,14 @@ impl App {
                 .iter()
                 .any(|p| !p.as_os_str().as_encoded_bytes().is_ascii())
                 || self
+                    .browse
                     .files
                     .iter()
                     .any(|f| !f.path.as_os_str().as_encoded_bytes().is_ascii()))
         {
             self.ensure_fonts()
         }
-        self.selection = selection;
+        self.browse.selection = selection;
         if self.quick.is_open() {
             if let Some(i) = quick_photo {
                 self.quick.photo = Some(i);
@@ -737,10 +756,10 @@ impl App {
             }
         }
         self.reorder();
-        if self.lib.enabled {
-            self.lib.metadata(
+        if self.browse.lib.enabled {
+            self.browse.lib.metadata(
                 &self.ctx,
-                &self.files,
+                &self.browse.files,
                 if structure { None } else { Some(&changed) },
             )
         }
@@ -753,41 +772,46 @@ impl App {
         }
     }
     fn reorder(&mut self) {
-        self.order = self.filter.order(&self.files);
+        self.browse.order = self.browse.filter.order(&self.browse.files);
         if self.review.open {
             return;
         }
-        let allowed: HashSet<_> = self.order.iter().copied().collect();
-        self.selection.ids.retain(|i| allowed.contains(i));
-        if self.selection.focus.is_some_and(|i| !allowed.contains(&i)) {
-            self.selection.focus = self.selection.ids.iter().next().copied()
+        let allowed: HashSet<_> = self.browse.order.iter().copied().collect();
+        self.browse.selection.ids.retain(|i| allowed.contains(i));
+        if self
+            .browse
+            .selection
+            .focus
+            .is_some_and(|i| !allowed.contains(&i))
+        {
+            self.browse.selection.focus = self.browse.selection.ids.iter().next().copied()
         }
         if self.quick.photo.is_some_and(|i| !allowed.contains(&i)) {
             self.close_quick_look();
         }
     }
     pub(crate) fn handle_watch_changes(&mut self, ctx: &Context, changes: Vec<PathBuf>) {
-        if self.sheet.has_job() {
-            self.pending_watch.extend(changes);
-            if self.pending_watch.len() > 4096 {
-                self.pending_watch.clear();
-                self.pending_watch.insert(self.settings.last.clone());
+        if self.tasks.sheet.has_job() {
+            self.browse.pending_watch.extend(changes);
+            if self.browse.pending_watch.len() > 4096 {
+                self.browse.pending_watch.clear();
+                self.browse.pending_watch.insert(self.settings.last.clone());
             }
             return;
         }
-        let mut merged = std::mem::take(&mut self.pending_watch);
+        let mut merged = std::mem::take(&mut self.browse.pending_watch);
         merged.extend(changes);
         if merged.is_empty() {
             return;
         }
         if merged.iter().any(|p| self.settings.roots.contains(p)) {
-            self.lib.probe_roots(ctx, &self.settings.roots);
+            self.browse.lib.probe_roots(ctx, &self.settings.roots);
         }
         if merged
             .iter()
             .any(|p| !matches!(ext(p).as_str(), "xmp" | "acr"))
         {
-            self.lib.refresh(ctx, &self.settings.roots)
+            self.browse.lib.refresh(ctx, &self.settings.roots)
         }
         let current_changes: Vec<PathBuf> = merged
             .into_iter()
@@ -805,7 +829,7 @@ impl App {
                 .filter_map(|p| p.file_name())
                 .collect();
             let mut affected = HashSet::new();
-            for (i, photo) in self.files.iter().enumerate() {
+            for (i, photo) in self.browse.files.iter().enumerate() {
                 let hit = sidecars(&photo.path)
                     .iter()
                     .any(|s| s.file_name().is_some_and(|n| names.contains(n)))
@@ -823,7 +847,9 @@ impl App {
                 {
                     self.xmp_refresh_count += 1;
                 }
-                self.lib.refresh_marks(ctx, &self.files, &affected);
+                self.browse
+                    .lib
+                    .refresh_marks(ctx, &self.browse.files, &affected);
             }
         } else {
             self.reload(&current_changes)
@@ -841,7 +867,13 @@ impl App {
             if !self.settings.roots.contains(&path) {
                 continue;
             }
-            let prev = self.lib.root_states.get(&path).cloned().unwrap_or_default();
+            let prev = self
+                .browse
+                .lib
+                .root_states
+                .get(&path)
+                .cloned()
+                .unwrap_or_default();
             let was_online = prev.online;
             if info.online {
                 let kind: library::SourceKind = info.kind.into();
@@ -850,7 +882,7 @@ impl App {
                     volume: info.name.clone(),
                     online: Some(true),
                 };
-                self.lib.root_states.insert(path.clone(), next);
+                self.browse.lib.root_states.insert(path.clone(), next);
                 if let Some(saved) = self.settings.sources.iter_mut().find(|s| s.path == path) {
                     if saved.kind != kind || saved.volume != info.name {
                         saved.kind = kind;
@@ -866,10 +898,10 @@ impl App {
                     settings_dirty = true;
                 }
                 if was_online == Some(false) {
-                    if let Some(w) = &mut self.lib.watcher {
+                    if let Some(w) = &mut self.browse.lib.watcher {
                         w.add(&path);
                     }
-                    self.lib.children.clear();
+                    self.browse.lib.children.clear();
                     need_refresh = true;
                     if self.settings.last == path || self.settings.last.starts_with(&path) {
                         need_reload = true;
@@ -878,12 +910,12 @@ impl App {
             } else {
                 let mut next = prev;
                 next.online = Some(false);
-                self.lib.root_states.insert(path.clone(), next);
+                self.browse.lib.root_states.insert(path.clone(), next);
                 if was_online == Some(true) {
-                    if let Some(w) = &mut self.lib.watcher {
+                    if let Some(w) = &mut self.browse.lib.watcher {
                         w.remove(&path);
                     }
-                    self.lib.children.clear();
+                    self.browse.lib.children.clear();
                     need_refresh = true;
                     if self.settings.last == path || self.settings.last.starts_with(&path) {
                         need_reload = true;
@@ -895,7 +927,7 @@ impl App {
             self.save();
         }
         if need_refresh {
-            self.lib.refresh(ctx, &self.settings.roots);
+            self.browse.lib.refresh(ctx, &self.settings.roots);
         }
         if need_reload {
             self.status.clear();
@@ -905,26 +937,29 @@ impl App {
     fn background(&mut self, ctx: &Context) {
         self.poll_root(ctx);
         self.poll_folder();
-        let write_seq = &self.photo_write_seq;
-        let (dirty, probed) = self.lib.apply(&mut self.files, |p, read_seq| {
-            write_seq.get(p).is_none_or(|&ws| read_seq >= ws)
-        });
-        if let Some(e) = self.lib.watch_error.take() {
+        let write_seq = &self.tasks.photo_write_seq;
+        let (dirty, probed) = self
+            .browse
+            .lib
+            .apply(&mut self.browse.files, |p, read_seq| {
+                write_seq.get(p).is_none_or(|&ws| read_seq >= ws)
+            });
+        if let Some(e) = self.browse.lib.watch_error.take() {
             self.status = e;
         }
         if dirty {
             self.reorder()
         }
         if let Some(list) = probed {
-            self.pending_sources = Some(list);
+            self.browse.pending_sources = Some(list);
         }
-        if !self.sheet.has_job() {
-            if let Some(list) = self.pending_sources.take() {
+        if !self.tasks.sheet.has_job() {
+            if let Some(list) = self.browse.pending_sources.take() {
                 self.apply_probed_sources(ctx, list);
             }
         }
         let mut incoming = Vec::new();
-        if let Some(w) = &mut self.lib.watcher {
+        if let Some(w) = &mut self.browse.lib.watcher {
             let (changes, delay, overflow) = w.poll();
             if let Some(d) = delay {
                 ctx.request_repaint_after(d)
@@ -932,53 +967,54 @@ impl App {
             incoming = changes;
             if overflow {
                 incoming.push(self.settings.last.clone());
-                self.lib.probe_roots(ctx, &self.settings.roots);
+                self.browse.lib.probe_roots(ctx, &self.settings.roots);
             }
         }
         if !incoming.is_empty() {
             self.handle_watch_changes(ctx, incoming);
-        } else if !self.sheet.has_job() && !self.pending_watch.is_empty() {
+        } else if !self.tasks.sheet.has_job() && !self.browse.pending_watch.is_empty() {
             self.handle_watch_changes(ctx, Vec::new());
         }
     }
     fn request(&mut self, ctx: &Context, i: usize, tier: DecodeTier, priority: Priority) {
-        let k = (self.ids[i], tier);
-        let confirmed_bytes = self.sensor.limit(k);
-        if self.files[i].video
-            || (self.textures.has(k) && (confirmed_bytes.is_none() || self.sensor_loaded(k.0)))
-            || self.failed.contains(&k)
-            || !self.pending.insert(k)
+        let k = (self.browse.ids[i], tier);
+        let confirmed_bytes = self.decode.sensor.limit(k);
+        if self.browse.files[i].video
+            || (self.decode.textures.has(k)
+                && (confirmed_bytes.is_none() || self.sensor_loaded(k.0)))
+            || self.decode.failed.contains(&k)
+            || !self.decode.pending.insert(k)
         {
             return;
         }
         if tier == THUMB {
-            if let Some(frame) = loupers_media::cache::thumb(self.ram.as_ref(), k.0, false) {
+            if let Some(frame) = loupers_media::cache::thumb(self.decode.ram.as_ref(), k.0, false) {
                 let img = frame.image;
-                self.textures.put_source(
+                self.decode.textures.put_source(
                     ctx,
                     k,
                     [img.width as usize, img.height as usize],
                     &img.rgba8,
                     frame.source,
                 );
-                self.pending.remove(&k);
+                self.decode.pending.remove(&k);
                 if self.review.overview() {
                     ctx.request_repaint();
                 }
                 return;
             }
         }
-        self.pool.queue.submit(Job {
+        self.decode.pool.queue.submit(Job {
             confirmed_bytes,
-            companion: self.files[i]
+            companion: self.browse.files[i]
                 .companions
                 .iter()
                 .find(|p| matches!(catalog::ext(p).as_str(), "jpg" | "jpeg"))
                 .cloned(),
             priority,
-            generation: self.pool.queue.generation(),
+            generation: self.decode.pool.queue.generation(),
             id: k.0,
-            path: self.files[i].path.clone(),
+            path: self.browse.files[i].path.clone(),
             tier,
         })
     }
@@ -987,23 +1023,23 @@ impl App {
             return None;
         }
         if tiles.is_empty() {
-            return self.quick.photo.or(self.selection.focus);
+            return self.quick.photo.or(self.browse.selection.focus);
         }
         // Moving to the confirmation dialog must not retarget a hovered RAW.
-        if let Some(id) = self.sensor.pinned(self.selection.focus) {
-            if let Some(&i) = tiles.iter().find(|&&i| self.ids[i] == id) {
+        if let Some(id) = self.decode.sensor.pinned(self.browse.selection.focus) {
+            if let Some(&i) = tiles.iter().find(|&&i| self.browse.ids[i] == id) {
                 return Some(i);
             }
         }
         self.review
             .hover
             .filter(|i| tiles.contains(i))
-            .or_else(|| self.selection.focus.filter(|i| tiles.contains(i)))
+            .or_else(|| self.browse.selection.focus.filter(|i| tiles.contains(i)))
             .or_else(|| tiles.first().copied())
     }
     fn plan(&mut self, ctx: &Context, visible: Vec<usize>, prefetch: Vec<usize>) {
-        let pressure = self.textures.full_bytes() > 0
-            || self.textures.uploading()
+        let pressure = self.decode.textures.full_bytes() > 0
+            || self.decode.textures.uploading()
             || Host
                 .process_rss_bytes()
                 .is_some_and(|rss| rss > 220_000_000);
@@ -1020,49 +1056,52 @@ impl App {
         let tiles = self.tiles();
         let mut skip_thumb = HashSet::new();
         if let Some(i) = self.quick.photo {
-            self.last_active_tile = None;
-            self.full_deferred.clear();
-            if !self.textures.uploading()
-                && self
-                    .debounce
-                    .check(ctx, self.ids[i], self.quick.zoom, Instant::now())
+            self.decode.last_active_tile = None;
+            self.decode.full_deferred.clear();
+            if !self.decode.textures.uploading()
+                && self.decode.debounce.check(
+                    ctx,
+                    self.browse.ids[i],
+                    self.quick.zoom,
+                    Instant::now(),
+                )
             {
                 jobs.push((i, FULL, Priority::Preview));
             }
             jobs.push((i, PREVIEW, Priority::Preview));
-            if !self.textures.has((self.ids[i], THUMB))
-                && !self.textures.has((self.ids[i], PREVIEW))
+            if !self.decode.textures.has((self.browse.ids[i], THUMB))
+                && !self.decode.textures.has((self.browse.ids[i], PREVIEW))
             {
                 skip_thumb.insert(i);
             }
             if self.quick.zoom == 1.
-                && self.textures.has((self.ids[i], PREVIEW))
-                && !self.textures.uploading()
-                && self.textures.full_bytes() == 0
+                && self.decode.textures.has((self.browse.ids[i], PREVIEW))
+                && !self.decode.textures.uploading()
+                && self.decode.textures.full_bytes() == 0
             {
-                if let Some(&id) = self.order.iter().skip_while(|&&x| x != i).nth(1) {
+                if let Some(&id) = self.browse.order.iter().skip_while(|&&x| x != i).nth(1) {
                     jobs.push((id, PREVIEW, Priority::Prefetch));
                 }
             }
         } else if self.mode() == ViewMode::Grid || self.review.overview() {
-            self.last_active_tile = None;
-            self.full_deferred.clear();
-            self.textures.release_full(&[]);
-            self.debounce.retain(&[]);
+            self.decode.last_active_tile = None;
+            self.decode.full_deferred.clear();
+            self.decode.textures.release_full(&[]);
+            self.decode.debounce.retain(&[]);
             if let Some(i) = self.review.scrub_detail() {
-                if self.textures.has((self.ids[i], THUMB))
-                    && !self.textures.has((self.ids[i], PREVIEW))
+                if self.decode.textures.has((self.browse.ids[i], THUMB))
+                    && !self.decode.textures.has((self.browse.ids[i], PREVIEW))
                 {
                     jobs.push((i, DecodeTier::Preview1024, Priority::Preview));
                 }
             }
         } else if !tiles.is_empty() {
             let active = self.active_tile(&tiles);
-            let active_id = active.map(|i| self.ids[i]);
-            if active_id != self.last_active_tile {
-                self.last_active_tile = active_id;
+            let active_id = active.map(|i| self.browse.ids[i]);
+            if active_id != self.decode.last_active_tile {
+                self.decode.last_active_tile = active_id;
                 if let Some(aid) = active_id {
-                    self.full_deferred.remove(&aid);
+                    self.decode.full_deferred.remove(&aid);
                 }
             }
             let mut ordered = tiles;
@@ -1071,51 +1110,55 @@ impl App {
                     ordered.swap(0, pos);
                 }
             }
-            let mut busy = self.textures.uploading() || self.pending.iter().any(|k| k.1 == FULL);
+            let mut busy =
+                self.decode.textures.uploading() || self.decode.pending.iter().any(|k| k.1 == FULL);
             for i in ordered {
                 jobs.push((i, PREVIEW, Priority::Preview));
-                if !self.textures.has((self.ids[i], THUMB))
-                    && !self.textures.has((self.ids[i], PREVIEW))
+                if !self.decode.textures.has((self.browse.ids[i], THUMB))
+                    && !self.decode.textures.has((self.browse.ids[i], PREVIEW))
                 {
                     skip_thumb.insert(i);
                 }
-                let k = (self.ids[i], FULL);
-                if self
-                    .debounce
-                    .check(ctx, self.ids[i], self.review.scale(i), Instant::now())
-                    && (!busy || self.pending.contains(&k))
-                    && !self.textures.has(k)
-                    && !self.failed.contains(&k)
-                    && !self.full_deferred.contains(&k.0)
+                let k = (self.browse.ids[i], FULL);
+                if self.decode.debounce.check(
+                    ctx,
+                    self.browse.ids[i],
+                    self.review.scale(i),
+                    Instant::now(),
+                ) && (!busy || self.decode.pending.contains(&k))
+                    && !self.decode.textures.has(k)
+                    && !self.decode.failed.contains(&k)
+                    && !self.decode.full_deferred.contains(&k.0)
                 {
                     jobs.push((i, FULL, Priority::Preview));
                     busy = true
                 }
             }
-        } else if let Some(i) = self.selection.focus {
-            self.last_active_tile = None;
-            self.full_deferred.clear();
-            if !self.textures.uploading()
+        } else if let Some(i) = self.browse.selection.focus {
+            self.decode.last_active_tile = None;
+            self.decode.full_deferred.clear();
+            if !self.decode.textures.uploading()
                 && self
+                    .decode
                     .debounce
-                    .check(ctx, self.ids[i], self.zoom, Instant::now())
+                    .check(ctx, self.browse.ids[i], self.zoom, Instant::now())
             {
                 jobs.push((i, FULL, Priority::Preview))
             }
             jobs.push((i, PREVIEW, Priority::Preview));
-            if !self.textures.has((self.ids[i], THUMB))
-                && !self.textures.has((self.ids[i], PREVIEW))
+            if !self.decode.textures.has((self.browse.ids[i], THUMB))
+                && !self.decode.textures.has((self.browse.ids[i], PREVIEW))
             {
                 skip_thumb.insert(i);
             }
             // Prefetch one successor only after the current preview is resident
             // and no FullRes upload/texture is holding memory.
             if self.zoom == 1.
-                && self.textures.has((self.ids[i], PREVIEW))
-                && !self.textures.uploading()
-                && self.textures.full_bytes() == 0
+                && self.decode.textures.has((self.browse.ids[i], PREVIEW))
+                && !self.decode.textures.uploading()
+                && self.decode.textures.full_bytes() == 0
             {
-                if let Some(&id) = self.order.iter().skip_while(|&&x| x != i).nth(1) {
+                if let Some(&id) = self.browse.order.iter().skip_while(|&&x| x != i).nth(1) {
                     jobs.push((id, PREVIEW, Priority::Prefetch))
                 }
             }
@@ -1132,12 +1175,12 @@ impl App {
                 .filter(|i| !skip_thumb.contains(i))
                 .map(|i| (i, THUMB, Priority::Prefetch)),
         );
-        if let Some((id, _)) = self.sensor.confirmed {
+        if let Some((id, _)) = self.decode.sensor.confirmed {
             if let Some(i) = self
                 .active_tile(&self.tiles())
-                .filter(|&i| self.ids[i] == id)
+                .filter(|&i| self.browse.ids[i] == id)
             {
-                if !self.textures.uploading() && !self.sensor_loaded(id) {
+                if !self.decode.textures.uploading() && !self.sensor_loaded(id) {
                     jobs.retain(|&(_, t, _)| t != FULL);
                     jobs.push((i, FULL, Priority::Preview));
                 }
@@ -1147,37 +1190,48 @@ impl App {
             let neighbor = self
                 .quick
                 .photo
-                .and_then(|i| self.order.iter().position(|&x| x == i))
+                .and_then(|i| self.browse.order.iter().position(|&x| x == i))
                 .and_then(|pos| pos.checked_sub(1))
-                .map(|pos| self.ids[self.order[pos]]);
-            self.textures.retain_previews(|id| {
+                .map(|pos| self.browse.ids[self.browse.order[pos]]);
+            self.decode.textures.retain_previews(|id| {
                 if neighbor == Some(id)
                     || self
                         .review
                         .scrub_detail()
-                        .is_some_and(|i| self.ids[i] == id)
+                        .is_some_and(|i| self.browse.ids[i] == id)
                 {
                     return true;
                 }
-                jobs.iter()
-                    .any(|&(i, t, p)| t == PREVIEW && p != Priority::Prefetch && self.ids[i] == id)
+                jobs.iter().any(|&(i, t, p)| {
+                    t == PREVIEW && p != Priority::Prefetch && self.browse.ids[i] == id
+                })
             });
         }
         jobs.retain(|&(i, t, p)| {
             !(p == Priority::Prefetch
                 && (pressure
-                    || self.files[i].size >= 64 << 20
-                    || (t == PREVIEW && self.files[i].raw && self.files[i].companions.is_empty())))
+                    || self.browse.files[i].size >= 64 << 20
+                    || (t == PREVIEW
+                        && self.browse.files[i].raw
+                        && self.browse.files[i].companions.is_empty())))
         });
         let wanted: HashMap<_, _> = jobs
             .iter()
-            .map(|&(i, t, p)| ((self.ids[i], t), p))
+            .map(|&(i, t, p)| ((self.browse.ids[i], t), p))
             .collect();
-        for k in self.pool.queue.prune(|id, t| wanted.get(&(id, t)).copied()) {
-            self.pending.remove(&k);
+        for k in self
+            .decode
+            .pool
+            .queue
+            .prune(|id, t| wanted.get(&(id, t)).copied())
+        {
+            self.decode.pending.remove(&k);
         }
         for (i, t, p) in jobs {
-            if t == THUMB && self.files[i].raw && self.pending.contains(&(self.ids[i], PREVIEW)) {
+            if t == THUMB
+                && self.browse.files[i].raw
+                && self.decode.pending.contains(&(self.browse.ids[i], PREVIEW))
+            {
                 continue;
             }
             self.request(ctx, i, t, p)
@@ -1191,8 +1245,8 @@ impl App {
         source: Source,
         derived: bool,
     ) {
-        loupers_media::cache::save_thumb(self.ram.as_ref(), id, img, source, derived);
-        self.textures.put_source(
+        loupers_media::cache::save_thumb(self.decode.ram.as_ref(), id, img, source, derived);
+        self.decode.textures.put_source(
             ctx,
             (id, THUMB),
             [img.width as usize, img.height as usize],
@@ -1208,14 +1262,15 @@ impl App {
             vec![]
         } else if let Some(i) = self.quick.photo {
             zoom::wants_detail(self.quick.zoom)
-                .then_some(self.ids[i])
+                .then_some(self.browse.ids[i])
                 .into_iter()
                 .collect()
         } else if tiles.is_empty() {
-            self.selection
+            self.browse
+                .selection
                 .focus
                 .filter(|_| zoom::wants_detail(self.zoom))
-                .map(|i| self.ids[i])
+                .map(|i| self.browse.ids[i])
                 .into_iter()
                 .collect()
         } else {
@@ -1223,39 +1278,39 @@ impl App {
                 .iter()
                 .copied()
                 .filter(|&i| self.review.detail(i))
-                .map(|i| self.ids[i])
+                .map(|i| self.browse.ids[i])
                 .collect()
         };
-        let protected = self.active_tile(&tiles).map(|i| self.ids[i]);
-        if let Some(id) =
-            protected.filter(|&id| !grid_only && self.sensor.waiting_for(id) && !full.contains(&id))
+        let protected = self.active_tile(&tiles).map(|i| self.browse.ids[i]);
+        if let Some(id) = protected
+            .filter(|&id| !grid_only && self.decode.sensor.waiting_for(id) && !full.contains(&id))
         {
             full.push(id);
         }
         self.reconcile_sensor(protected.filter(|id| full.contains(id)));
-        self.debounce.retain(&full);
-        self.textures.release_full(&full);
-        self.full_deferred.retain(|id| full.contains(id));
-        if self.textures.full_bytes() == 0 && !self.textures.uploading() {
-            self.full_deferred.clear();
+        self.decode.debounce.retain(&full);
+        self.decode.textures.release_full(&full);
+        self.decode.full_deferred.retain(|id| full.contains(id));
+        if self.decode.textures.full_bytes() == 0 && !self.decode.textures.uploading() {
+            self.decode.full_deferred.clear();
         }
-        while let Ok((j, r)) = self.pool.rx.try_recv() {
-            if !self.pool.queue.accept(&j) {
+        while let Ok((j, r)) = self.decode.pool.rx.try_recv() {
+            if !self.decode.pool.queue.accept(&j) {
                 continue;
             }
             let k = (j.id, j.tier);
-            self.pending.remove(&k);
+            self.decode.pending.remove(&k);
             if j.tier == DecodeTier::Preview1024
                 && !self
                     .review
                     .scrub_detail()
-                    .is_some_and(|i| self.ids[i] == j.id)
+                    .is_some_and(|i| self.browse.ids[i] == j.id)
             {
                 continue;
             }
             if grid_only && j.tier == PREVIEW {
                 if let Ok(frame) = r {
-                    if !self.textures.has((j.id, THUMB)) {
+                    if !self.decode.textures.has((j.id, THUMB)) {
                         self.store_thumb(
                             ctx,
                             j.id,
@@ -1275,20 +1330,21 @@ impl App {
                     let img = frame.image;
                     if let Some(warning) = frame.warning {
                         if j.tier == PREVIEW {
-                            self.sensor.error = Some((j.id, warning.clone()));
+                            self.decode.sensor.error = Some((j.id, warning.clone()));
                         }
                         self.status = warning;
                     }
                     if j.tier == FULL {
                         match self
+                            .decode
                             .textures
                             .start_detail(j.id, img, protected, frame.source)
                         {
                             textures::StartFull::Accepted { evicted } => {
-                                self.full_deferred.extend(evicted);
+                                self.decode.full_deferred.extend(evicted);
                             }
                             textures::StartFull::Deferred => {
-                                self.full_deferred.insert(j.id);
+                                self.decode.full_deferred.insert(j.id);
                             }
                             textures::StartFull::ExceedsSingleLimit(bytes) => {
                                 self.status = format!(
@@ -1297,7 +1353,7 @@ impl App {
                                     bytes as f64 / 1e6,
                                     textures::FULL_SINGLE_MAX as f64 / 1e6
                                 );
-                                self.failed.insert(k);
+                                self.decode.failed.insert(k);
                             }
                         }
                         continue;
@@ -1306,12 +1362,12 @@ impl App {
                         self.store_thumb(ctx, j.id, &img, frame.source, false);
                         continue;
                     }
-                    if j.tier == PREVIEW && !self.textures.has((j.id, THUMB)) {
+                    if j.tier == PREVIEW && !self.decode.textures.has((j.id, THUMB)) {
                         let thumb = downsample_rgba(&img, 256);
                         self.store_thumb(ctx, j.id, &thumb, frame.source, true);
-                        self.pending.remove(&(j.id, THUMB));
+                        self.decode.pending.remove(&(j.id, THUMB));
                     }
-                    self.textures.put_source(
+                    self.decode.textures.put_source(
                         ctx,
                         k,
                         [img.width as usize, img.height as usize],
@@ -1323,12 +1379,12 @@ impl App {
                     self.status = format!("{}: {e}", j.path.display());
                     eprintln!("{}", self.status);
                     if j.confirmed_bytes.is_some() {
-                        self.sensor.confirmed = None;
-                        self.sensor.error = Some((j.id, e));
+                        self.decode.sensor.confirmed = None;
+                        self.decode.sensor.error = Some((j.id, e));
                     } else {
-                        self.failed.insert(k);
+                        self.decode.failed.insert(k);
                         if j.tier == FULL || j.tier == PREVIEW {
-                            self.sensor.error = Some((j.id, e));
+                            self.decode.sensor.error = Some((j.id, e));
                         }
                     }
                 }
@@ -1396,12 +1452,13 @@ impl eframe::App for App {
         if self.times.len() > 120 {
             self.times.pop_front();
         }
-        self.wake.store(false, Ordering::Release);
+        self.decode.wake.store(false, Ordering::Release);
         self.background(ctx);
         if self.fonts.is_some()
-            && (!self.lib.search.is_ascii()
-                || !self.lib.input.is_ascii()
+            && (!self.browse.lib.search.is_ascii()
+                || !self.browse.lib.input.is_ascii()
                 || self
+                    .browse
                     .lib
                     .children
                     .values()
@@ -1410,11 +1467,11 @@ impl eframe::App for App {
         {
             self.ensure_fonts()
         }
-        if !self.sheet.active() {
+        if !self.tasks.sheet.active() {
             self.poll_scan();
         }
         if !self.auto
-            && !self.sheet.active()
+            && !self.tasks.sheet.active()
             && !ctx.wants_keyboard_input()
             && !ctx.memory(|m| m.any_popup_open())
             && !self.sensor_input(ctx)
@@ -1422,7 +1479,7 @@ impl eframe::App for App {
             self.shortcuts(ctx)
         }
         self.drain(ctx);
-        self.textures.pump(ctx);
+        self.decode.textures.pump(ctx);
         self.finish_sensor();
         if self.mode() == ViewMode::Review {
             self.overlay(ctx);
@@ -1520,9 +1577,9 @@ fn culling_session() {
     };
     let none = Modifiers::NONE;
     let cmd = Modifiers::COMMAND;
-    assert_eq!(app.selection.focus, Some(0));
+    assert_eq!(app.browse.selection.focus, Some(0));
     key(&mut app, K::ArrowRight, none);
-    assert_eq!(app.selection.focus, Some(1));
+    assert_eq!(app.browse.selection.focus, Some(1));
     key(&mut app, K::ArrowLeft, none);
     key(&mut app, K::Num5, none);
     key(&mut app, K::A, none);
@@ -1536,17 +1593,17 @@ fn culling_session() {
     key(&mut app, K::Num0, none);
     key(&mut app, K::Num0, cmd);
     assert_eq!(
-        app.files[0].marks,
+        app.browse.files[0].marks,
         Marks {
             rating: 0,
             label: "Purple".into()
         }
     );
     key(&mut app, K::Num0, none);
-    assert!(app.files[0].marks.label.is_empty());
+    assert!(app.browse.files[0].marks.label.is_empty());
     key(&mut app, K::Num2, none);
     key(&mut app, K::Num2, none);
-    assert_eq!(app.files[0].marks.rating, 0);
+    assert_eq!(app.browse.files[0].marks.rating, 0);
     app.settings.persist_reject = true;
     key(&mut app, K::X, none);
     assert_eq!(xmp::read(&root.join("A.RAF"), &Host).unwrap().rating, -1);
@@ -1556,14 +1613,14 @@ fn culling_session() {
     assert!(!app.settings.compact);
     key(&mut app, K::X, none);
     key(&mut app, K::X, Modifiers::ALT);
-    assert_eq!(app.order, [0]);
+    assert_eq!(app.browse.order, [0]);
     key(&mut app, K::X, Modifiers::ALT);
     key(&mut app, K::A, cmd);
-    assert_eq!(app.selection.ids.len(), 2);
+    assert_eq!(app.browse.selection.ids.len(), 2);
     key(&mut app, K::Num3, none);
-    assert!(app.sheet.has_job());
+    assert!(app.tasks.sheet.has_job());
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while app.sheet.has_job() {
+    while app.tasks.sheet.has_job() {
         assert!(Instant::now() < deadline, "batch XMP timed out");
         let _ = ctx.run(Default::default(), |ctx| {
             app.poll_active_job(ctx);
@@ -1573,7 +1630,7 @@ fn culling_session() {
     assert_eq!(xmp::read(&root.join("B.JPG"), &Host).unwrap().rating, 3);
     let drain = |app: &mut App| {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while app.sheet.has_job() {
+        while app.tasks.sheet.has_job() {
             assert!(Instant::now() < deadline);
             let _ = ctx.run(Default::default(), |ctx| {
                 app.poll_active_job(ctx);
@@ -1584,13 +1641,13 @@ fn culling_session() {
     };
     key(&mut app, K::Backspace, cmd);
     drain(&mut app);
-    assert!(app.files.is_empty());
+    assert!(app.browse.files.is_empty());
     assert!(!root.join("A.JPG").exists());
     key(&mut app, K::Z, cmd);
     drain(&mut app);
-    assert_eq!(app.files.len(), 2);
+    assert_eq!(app.browse.files.len(), 2);
     assert!(root.join("A.JPG").exists() && root.join("A.xmp").exists());
-    assert!(!app.files[0].rejected);
+    assert!(!app.browse.files[0].rejected);
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1674,7 +1731,7 @@ fn grid_input_and_cjk() {
     a.act(actions::Action::Move(-(a.cols as isize)));
     run(&mut a, vec![]);
     assert_eq!(a.grid_offset, 5. * 144.);
-    let focused = a.selection.focus.unwrap();
+    let focused = a.browse.selection.focus.unwrap();
     a.settings.columns = 2;
     a.act(actions::Action::Grid);
     run(&mut a, vec![]);
@@ -1703,8 +1760,8 @@ fn grid_input_and_cjk() {
     let old = a.grid_offset;
     drag(&mut a, 801., 250., 420.);
     assert!(a.grid_offset > old + 200., "scrollbar {}", a.grid_offset);
-    a.filter.sort = Sort::Capture;
-    for (i, f) in a.files.iter_mut().enumerate() {
+    a.browse.filter.sort = Sort::Capture;
+    for (i, f) in a.browse.files.iter_mut().enumerate() {
         f.info.date = format!("2025-08-{:02}", 1 + i / 10)
     }
     a.reorder();
@@ -1767,7 +1824,7 @@ mod browsing_tests {
                 full.clone(),
             ] {
                 info.exposure = "Review summary".into();
-                a.files[0].info = info.clone();
+                a.browse.files[0].info = info.clone();
                 let out = ctx.run(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
@@ -1817,21 +1874,23 @@ mod browsing_tests {
     fn grid_only_schedules_thumbnails() {
         let (_dir, ctx, mut a) = fixture();
         a.zoom = 0.;
-        let id = a.ids[0];
-        a.textures.put(&ctx, (id, PREVIEW), [1, 1], &[255; 4]);
+        let id = a.browse.ids[0];
+        a.decode
+            .textures
+            .put(&ctx, (id, PREVIEW), [1, 1], &[255; 4]);
         // Other tests share this process and may already have crossed the RSS threshold.
         a.plan_with_pressure(&ctx, vec![0, 1], vec![2], true);
         assert_eq!(
-            a.pending,
-            HashSet::from([(a.ids[0], THUMB), (a.ids[1], THUMB)])
+            a.decode.pending,
+            HashSet::from([(a.browse.ids[0], THUMB), (a.browse.ids[1], THUMB)])
         );
         for count in [1, 2, 4] {
-            a.selection.ids = (0..count).collect();
+            a.browse.selection.ids = (0..count).collect();
             assert_eq!(a.mode(), ViewMode::Grid);
             assert!(a.tiles().is_empty());
             a.plan_with_pressure(&ctx, vec![0, 1], vec![2], false);
-            assert_eq!(a.pending.len(), 3);
-            assert!(a.pending.iter().all(|&(_, tier)| tier == THUMB));
+            assert_eq!(a.decode.pending.len(), 3);
+            assert!(a.decode.pending.iter().all(|&(_, tier)| tier == THUMB));
         }
         a.act(actions::Action::Grid);
         assert_eq!(a.mode(), ViewMode::PreviewCompare);
@@ -1839,11 +1898,11 @@ mod browsing_tests {
         assert_eq!(a.mode(), ViewMode::Preview);
         a.zoom = 0.;
         a.plan(&ctx, vec![], vec![]);
-        assert!(a.pending.contains(&(id, FULL)));
+        assert!(a.decode.pending.contains(&(id, FULL)));
         a.act(actions::Action::Grid);
         a.plan(&ctx, vec![], vec![]);
         a.drain(&ctx);
-        assert!(!a.textures.uploading() && a.textures.full(id).is_none());
+        assert!(!a.decode.textures.uploading() && a.decode.textures.full(id).is_none());
     }
     #[test]
     fn grid_double_click_opens_clicked_photo() {
@@ -1871,8 +1930,8 @@ mod browsing_tests {
             }]);
         }
         assert_eq!(a.mode(), ViewMode::Preview);
-        assert_eq!(a.selection.focus, Some(1));
-        assert_eq!(a.scroll_to, Some(ScrollTo::Center));
+        assert_eq!(a.browse.selection.focus, Some(1));
+        assert_eq!(a.browse.scroll_to, Some(ScrollTo::Center));
     }
     fn assert_footer_alignment(ctx: &Context, sidebar: bool) {
         let panel = |id| {
@@ -2058,14 +2117,14 @@ mod browsing_tests {
         run(&mut a, vec![]);
         let saved_offset = a.grid_offset;
         assert!(saved_offset > 0.);
-        a.selection.ids = HashSet::from([1, 2, 3]);
-        a.selection.focus = Some(2);
-        let saved_sel = a.selection.ids.clone();
+        a.browse.selection.ids = HashSet::from([1, 2, 3]);
+        a.browse.selection.focus = Some(2);
+        let saved_sel = a.browse.selection.ids.clone();
 
         // Seed preview texture so zoom/pan canvas has known dimensions.
         for i in 0..5 {
-            let id = a.ids[i];
-            a.textures.put(
+            let id = a.browse.ids[i];
+            a.decode.textures.put(
                 &ctx,
                 (id, PREVIEW),
                 [1600, 1000],
@@ -2088,21 +2147,21 @@ mod browsing_tests {
             run(&mut a, key_evt(k, m));
             assert_eq!(a.mode(), ViewMode::Grid);
             assert_eq!(a.quick.photo, Some(2));
-            assert_eq!(a.selection.ids, saved_sel);
+            assert_eq!(a.browse.selection.ids, saved_sel);
         }
 
         // ArrowRight / ArrowLeft step quick-look photo without mutating Grid selection.
         run(&mut a, key_evt(Key::ArrowRight, Modifiers::NONE));
         assert_eq!(a.quick.photo, Some(3));
-        assert_eq!(a.selection.ids, saved_sel);
-        assert_eq!(a.selection.focus, Some(2));
+        assert_eq!(a.browse.selection.ids, saved_sel);
+        assert_eq!(a.browse.selection.focus, Some(2));
         run(&mut a, key_evt(Key::ArrowLeft, Modifiers::NONE));
         assert_eq!(a.quick.photo, Some(2));
 
         // Z toggles 1:1 and schedules FullRes; wheel zoom & drag pan affect only quick-look (not Grid scroll).
         run(&mut a, key_evt(Key::Z, Modifiers::NONE));
         assert_eq!(a.quick.zoom, 0.);
-        assert!(a.pending.contains(&(a.ids[2], FULL)));
+        assert!(a.decode.pending.contains(&(a.browse.ids[2], FULL)));
         let center = pos2(640., 300.);
         run(&mut a, vec![Event::PointerMoved(center)]);
         run(
@@ -2158,30 +2217,37 @@ mod browsing_tests {
         run(&mut a, key_evt(Key::Num5, Modifiers::NONE));
         run(&mut a, key_evt(Key::A, Modifiers::NONE));
         run(&mut a, key_evt(Key::X, Modifiers::NONE));
-        assert_eq!(a.files[2].marks.rating, 5);
-        assert_eq!(a.files[2].marks.label, "Green");
-        assert!(a.files[2].rejected);
+        assert_eq!(a.browse.files[2].marks.rating, 5);
+        assert_eq!(a.browse.files[2].marks.label, "Green");
+        assert!(a.browse.files[2].rejected);
         for other in [1, 3] {
-            assert_eq!(a.files[other].marks.rating, 0);
-            assert!(a.files[other].marks.label.is_empty());
-            assert!(!a.files[other].rejected);
+            assert_eq!(a.browse.files[other].marks.rating, 0);
+            assert!(a.browse.files[other].marks.label.is_empty());
+            assert!(!a.browse.files[other].rejected);
         }
-        assert_eq!(a.selection.ids, saved_sel);
+        assert_eq!(a.browse.selection.ids, saved_sel);
 
         // Close with Space releases FullRes, prunes queued detail work, and discards any in-flight FullRes result.
         run(&mut a, key_evt(Key::Z, Modifiers::NONE));
-        assert!(a.pending.contains(&(a.ids[2], FULL)) || a.textures.full(a.ids[2]).is_some());
+        assert!(
+            a.decode.pending.contains(&(a.browse.ids[2], FULL))
+                || a.decode.textures.full(a.browse.ids[2]).is_some()
+        );
         run(&mut a, key_evt(Key::Space, Modifiers::NONE));
         assert!(!a.quick.is_open());
-        assert!(!a.textures.uploading() && a.textures.full(a.ids[2]).is_none());
+        assert!(
+            !a.decode.textures.uploading() && a.decode.textures.full(a.browse.ids[2]).is_none()
+        );
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while a.pending.iter().any(|&(_, t)| t == FULL) && Instant::now() < deadline {
+        while a.decode.pending.iter().any(|&(_, t)| t == FULL) && Instant::now() < deadline {
             run(&mut a, vec![]);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(!a.pending.iter().any(|&(_, t)| t == FULL));
-        assert!(!a.textures.uploading() && a.textures.full(a.ids[2]).is_none());
-        assert_eq!(a.selection.ids, saved_sel);
+        assert!(!a.decode.pending.iter().any(|&(_, t)| t == FULL));
+        assert!(
+            !a.decode.textures.uploading() && a.decode.textures.full(a.browse.ids[2]).is_none()
+        );
+        assert_eq!(a.browse.selection.ids, saved_sel);
         assert_eq!(a.grid_offset, saved_offset);
 
         // Closing immediately after wheel zoom in quick-look must NOT leak smooth scroll back to Grid.
@@ -2308,10 +2374,10 @@ mod browsing_tests {
         a.select(0, Modifiers::NONE);
         a.open_quick_look();
         assert_eq!(a.quick.photo, Some(0));
-        a.filter.rejected = true;
+        a.browse.filter.rejected = true;
         a.reorder();
         assert!(!a.quick.is_open());
-        a.filter.rejected = false;
+        a.browse.filter.rejected = false;
         a.reorder();
 
         // 4. Deleting quick-look photo on disk and reloading safely exits quick-look.
@@ -2337,16 +2403,18 @@ mod browsing_tests {
     fn compare_two_40mp_zoom_does_not_thrash_or_loop() {
         let (_dir, ctx, mut a) = fixture();
         a.settings.compact = true;
-        a.selection.ids = HashSet::from([0, 1]);
-        a.selection.focus = Some(0);
+        a.browse.selection.ids = HashSet::from([0, 1]);
+        a.browse.selection.focus = Some(0);
         assert_eq!(a.mode(), ViewMode::PreviewCompare);
         // Synced 1:1 zoom on both compare tiles (0 and 1).
         a.act(actions::Action::Zoom);
-        let id0 = a.ids[0];
-        let id1 = a.ids[1];
-        a.textures
+        let id0 = a.browse.ids[0];
+        let id1 = a.browse.ids[1];
+        a.decode
+            .textures
             .put(&ctx, (id0, PREVIEW), [16, 16], &[255; 16 * 16 * 4]);
-        a.textures
+        a.decode
+            .textures
             .put(&ctx, (id1, PREVIEW), [16, 16], &[255; 16 * 16 * 4]);
         let big = || DecodedImage {
             width: 8000,
@@ -2356,57 +2424,59 @@ mod browsing_tests {
 
         // Tile 0 (focused) gets FullRes first; tile 1 (unfocused) is deferred rather than evicting tile 0.
         a.plan(&ctx, vec![], vec![]);
-        assert!(a.pending.contains(&(id0, FULL)));
-        assert!(!a.pending.contains(&(id1, FULL)));
-        a.pending.remove(&(id0, FULL));
+        assert!(a.decode.pending.contains(&(id0, FULL)));
+        assert!(!a.decode.pending.contains(&(id1, FULL)));
+        a.decode.pending.remove(&(id0, FULL));
         assert_eq!(
-            a.textures.start_full(id0, big(), Some(id0)),
+            a.decode.textures.start_full(id0, big(), Some(id0)),
             textures::StartFull::Accepted { evicted: vec![] }
         );
-        while a.textures.uploading() {
-            a.textures.pump(&ctx);
+        while a.decode.textures.uploading() {
+            a.decode.textures.pump(&ctx);
         }
-        assert!(a.textures.has((id0, FULL)));
+        assert!(a.decode.textures.has((id0, FULL)));
 
         // Next plan schedules unfocused tile 1 once; when its 40 MP surface arrives it is deferred
         // (preserving focused tile 0) and subsequent plan() frames must NOT re-schedule tile 1!
         a.plan(&ctx, vec![], vec![]);
-        assert!(a.pending.contains(&(id1, FULL)));
-        a.pending.remove(&(id1, FULL));
+        assert!(a.decode.pending.contains(&(id1, FULL)));
+        a.decode.pending.remove(&(id1, FULL));
         assert_eq!(
-            a.textures.start_full(id1, big(), Some(id0)),
+            a.decode.textures.start_full(id1, big(), Some(id0)),
             textures::StartFull::Deferred
         );
-        a.full_deferred.insert(id1);
+        a.decode.full_deferred.insert(id1);
         for _ in 0..5 {
             a.plan(&ctx, vec![], vec![]);
             assert!(
-                !a.pending.contains(&(id1, FULL)) && !a.pending.contains(&(id0, FULL)),
+                !a.decode.pending.contains(&(id1, FULL))
+                    && !a.decode.pending.contains(&(id0, FULL)),
                 "compare mode must not thrash or re-decode deferred tile"
             );
         }
-        assert!(a.textures.has((id0, FULL)));
-        assert!(a.textures.has((id1, PREVIEW)));
+        assert!(a.decode.textures.has((id0, FULL)));
+        assert!(a.decode.textures.has((id1, PREVIEW)));
 
         // Explicitly moving focus to tile 1 clears its deferred flag, upgrades tile 1, evicts tile 0,
         // and marks tile 0 deferred so it also does NOT thrash back!
-        a.selection.focus = Some(1);
+        a.browse.selection.focus = Some(1);
         a.plan(&ctx, vec![], vec![]);
-        assert!(a.pending.contains(&(id1, FULL)));
-        a.pending.remove(&(id1, FULL));
-        let res = a.textures.start_full(id1, big(), Some(id1));
+        assert!(a.decode.pending.contains(&(id1, FULL)));
+        a.decode.pending.remove(&(id1, FULL));
+        let res = a.decode.textures.start_full(id1, big(), Some(id1));
         assert_eq!(res, textures::StartFull::Accepted { evicted: vec![id0] });
         if let textures::StartFull::Accepted { evicted } = res {
-            a.full_deferred.extend(evicted);
+            a.decode.full_deferred.extend(evicted);
         }
-        while a.textures.uploading() {
-            a.textures.pump(&ctx);
+        while a.decode.textures.uploading() {
+            a.decode.textures.pump(&ctx);
         }
-        assert!(a.textures.has((id1, FULL)) && !a.textures.has((id0, FULL)));
+        assert!(a.decode.textures.has((id1, FULL)) && !a.decode.textures.has((id0, FULL)));
         for _ in 0..5 {
             a.plan(&ctx, vec![], vec![]);
             assert!(
-                !a.pending.contains(&(id0, FULL)) && !a.pending.contains(&(id1, FULL)),
+                !a.decode.pending.contains(&(id0, FULL))
+                    && !a.decode.pending.contains(&(id1, FULL)),
                 "evicted tile 0 must not loop back after focus switched to tile 1"
             );
         }
@@ -2462,21 +2532,30 @@ mod browsing_tests {
         );
         // Wait for startup background probe to finish.
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while app.lib.root_states.values().any(|s| s.online.is_none()) && Instant::now() < deadline
+        while app
+            .browse
+            .lib
+            .root_states
+            .values()
+            .any(|s| s.online.is_none())
+            && Instant::now() < deadline
         {
             app.background(&ctx);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(app.lib.root_states[&parent].online, Some(true));
-        assert_eq!(app.lib.root_states[&child_gone].online, Some(false));
-        assert_eq!(app.lib.root_states[&offline_only].online, Some(false));
-        assert_eq!(app.lib.root_states[&child_gone].volume, "tfcard2");
+        assert_eq!(app.browse.lib.root_states[&parent].online, Some(true));
+        assert_eq!(app.browse.lib.root_states[&child_gone].online, Some(false));
+        assert_eq!(
+            app.browse.lib.root_states[&offline_only].online,
+            Some(false)
+        );
+        assert_eq!(app.browse.lib.root_states[&child_gone].volume, "tfcard2");
 
         // 1. Clicking nested offline root `child_gone` selects it directly and NEVER enters `parent`.
         app.navigate(&ctx, views::NavTarget::Root(2));
         assert_eq!(app.settings.last, child_gone);
         assert_eq!(app.active_root_index(), Some(2));
-        assert!(app.files.is_empty());
+        assert!(app.browse.files.is_empty());
 
         // 2. Removing `child_gone` removes ONLY index 2, preserves `parent`, and falls back to an online root
         // (preferring online `parent` over offline `offline_only` at index 0!).
@@ -2499,7 +2578,7 @@ mod browsing_tests {
         );
         app.wait_folder();
         assert_eq!(app.settings.last, other_online);
-        assert_eq!(app.selection.focus, Some(0));
+        assert_eq!(app.browse.selection.focus, Some(0));
         let gone_hit = other_online.join("gone.jpg");
         app.navigate(&ctx, views::NavTarget::SearchHit(gone_hit));
         app.wait_folder();
@@ -2638,7 +2717,14 @@ mod browsing_tests {
         );
         let wait_probe = |app: &mut App, expected: Option<bool>| {
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
-            while app.lib.root_states.get(&mount).and_then(|s| s.online) != expected {
+            while app
+                .browse
+                .lib
+                .root_states
+                .get(&mount)
+                .and_then(|s| s.online)
+                != expected
+            {
                 assert!(Instant::now() < deadline, "probe timed out");
                 app.background(&ctx);
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2647,41 +2733,41 @@ mod browsing_tests {
         wait_probe(&mut app, Some(true));
         app.wait_folder();
         let initial_reloads = app.reload_count;
-        let saved_kind = app.lib.root_states[&mount].kind;
-        let saved_vol = app.lib.root_states[&mount].volume.clone();
+        let saved_kind = app.browse.lib.root_states[&mount].kind;
+        let saved_vol = app.browse.lib.root_states[&mount].volume.clone();
         assert!(app.settings.sources.iter().any(|s| s.path == mount));
 
         // Unplug `mount` while cached state is still `online == Some(true)`, then click `mount`:
         // offline state must update immediately without entering parent.
         fs::remove_dir_all(&mount).unwrap();
-        assert_eq!(app.lib.root_states[&mount].online, Some(true));
+        assert_eq!(app.browse.lib.root_states[&mount].online, Some(true));
         app.navigate(&ctx, views::NavTarget::Root(1));
         app.wait_folder();
         assert_eq!(app.settings.last, mount);
         assert_eq!(app.active_root_index(), Some(1));
-        assert_eq!(app.lib.root_states[&mount].online, Some(false));
-        assert_eq!(app.lib.root_states[&mount].kind, saved_kind);
-        assert_eq!(app.lib.root_states[&mount].volume, saved_vol);
-        assert!(app.files.is_empty());
+        assert_eq!(app.browse.lib.root_states[&mount].online, Some(false));
+        assert_eq!(app.browse.lib.root_states[&mount].kind, saved_kind);
+        assert_eq!(app.browse.lib.root_states[&mount].volume, saved_vol);
+        assert!(app.browse.files.is_empty());
 
         // Simulate reconnect: recreate directory with new files, refresh probe -> online + reloaded.
         fs::create_dir_all(&mount).unwrap();
         fs::write(mount.join("reconnected_a.dng"), b"dng-a").unwrap();
         fs::write(mount.join("reconnected_b.dng"), b"dng-b").unwrap();
-        app.lib.probe_roots(&ctx, &app.settings.roots);
+        app.browse.lib.probe_roots(&ctx, &app.settings.roots);
         wait_probe(&mut app, Some(true));
         app.wait_folder();
-        assert_eq!(app.files.len(), 2);
-        assert_eq!(app.files[0].name(), "reconnected_a.dng");
+        assert_eq!(app.browse.files.len(), 2);
+        assert_eq!(app.browse.files[0].name(), "reconnected_a.dng");
         assert!(app.reload_count > initial_reloads);
 
         // 4. Probe results arriving during an active batch job must be deferred until the job ends.
         app.read_only = false;
         app.act(actions::Action::SelectAll);
         app.act(actions::Action::Rate(5));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         let reloads_before_job = app.reload_count;
-        app.pending_sources = Some(vec![(
+        app.browse.pending_sources = Some(vec![(
             mount.clone(),
             loupers_platform::VolumeInfo {
                 kind: loupers_platform::VolumeKind::Folder,
@@ -2691,24 +2777,24 @@ mod browsing_tests {
         )]);
         app.background(&ctx);
         assert_eq!(
-            app.lib.root_states[&mount].online,
+            app.browse.lib.root_states[&mount].online,
             Some(true),
             "source update must stay deferred while a batch job is running"
         );
         assert_eq!(app.reload_count, reloads_before_job);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while app.sheet.has_job() {
+        while app.tasks.sheet.has_job() {
             assert!(Instant::now() < deadline, "batch XMP job timed out");
             let _ = ctx.run(Default::default(), |ctx| {
                 app.poll_active_job(ctx);
             });
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(app.files[0].marks.rating, 5);
-        assert_eq!(app.files[1].marks.rating, 5);
+        assert_eq!(app.browse.files[0].marks.rating, 5);
+        assert_eq!(app.browse.files[1].marks.rating, 5);
         app.background(&ctx);
         assert_eq!(
-            app.lib.root_states[&mount].online,
+            app.browse.lib.root_states[&mount].online,
             Some(false),
             "deferred source update must apply once the batch job ends"
         );

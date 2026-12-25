@@ -91,6 +91,7 @@ impl ZoomRun {
     }
     pub fn new(app: &mut App, out: PathBuf) -> Self {
         let rows: Vec<_> = app
+            .browse
             .files
             .iter()
             .enumerate()
@@ -108,7 +109,7 @@ impl ZoomRun {
             fit_since: None,
             step: Step::Preview,
             since: Instant::now(),
-            before_detail: PathCounts::snapshot(&app.pool),
+            before_detail: PathCounts::snapshot(&app.decode.pool),
         }
     }
     pub fn tick(&mut self, ctx: &Context, a: &mut App) {
@@ -118,16 +119,16 @@ impl ZoomRun {
             return;
         }
         let i = self.rows[n];
-        let id = a.ids[i];
-        assert_eq!(a.selection.focus, Some(i));
-        let stats = a.pool.queue.counts();
+        let id = a.browse.ids[i];
+        assert_eq!(a.browse.selection.focus, Some(i));
+        let stats = a.decode.pool.queue.counts();
         assert!(
             self.since.elapsed() < Duration::from_secs(60),
             "zoom timeout"
         );
-        assert!(a.failed.is_empty(), "failed to decode");
+        assert!(a.decode.failed.is_empty(), "failed to decode");
         match self.step {
-            Step::Preview if a.textures.has((id, PREVIEW)) => {
+            Step::Preview if a.decode.textures.has((id, PREVIEW)) => {
                 self.before = memory();
                 a.zoom = 1.2;
                 self.step = Step::Bump;
@@ -135,7 +136,7 @@ impl ZoomRun {
             }
             Step::Bump if self.since.elapsed() >= Duration::from_millis(160) => {
                 assert_eq!(stats.full_started, n as u64);
-                self.before_detail = PathCounts::snapshot(&a.pool);
+                self.before_detail = PathCounts::snapshot(&a.decode.pool);
                 if n % 2 == 0 {
                     a.zoom = 2.25
                 } else {
@@ -145,13 +146,13 @@ impl ZoomRun {
                 self.step = Step::Detail;
                 self.since = Instant::now();
             }
-            Step::Detail if a.textures.has((id, FULL)) => {
-                let sz = a.textures.full(id).unwrap().0;
+            Step::Detail if a.decode.textures.has((id, FULL)) => {
+                let sz = a.decode.textures.full(id).unwrap().0;
                 assert!(sz.x.max(sz.y) >= 1920.);
                 if n % 2 == 0 {
                     assert!(self.since.elapsed() >= Duration::from_millis(120))
                 }
-                let after = PathCounts::snapshot(&a.pool);
+                let after = PathCounts::snapshot(&a.decode.pool);
                 let decode_path = PathCounts::delta_label(self.before_detail, after);
                 if a.demosaic {
                     assert_eq!(
@@ -161,11 +162,11 @@ impl ZoomRun {
                 }
                 let mp = (sz.x as f64 * sz.y as f64) / 1_000_000.0;
                 self.results.push(json!({
-                    "file": a.files[i].name(),
+                    "file": a.browse.files[i].name(),
                     "before_zoom":self.before,
                     "detail":memory(),
-                    "sensor_dimensions":loupers_media::full_estimate(&a.files[i].path).ok().map(|e|[e.width,e.height]),
-                    "path": a.files[i].path.display().to_string(),
+                    "sensor_dimensions":loupers_media::full_estimate(&a.browse.files[i].path).ok().map(|e|[e.width,e.height]),
+                    "path": a.browse.files[i].path.display().to_string(),
                     "decode_path": decode_path,
                     "width": sz.x as u32,
                     "height": sz.y as u32,
@@ -173,7 +174,7 @@ impl ZoomRun {
                     "mode": if n % 2 == 0 { "2.25x" } else { "1:1" },
                     "detail_ms": self.since.elapsed().as_millis(),
                     "peak_bytes": loupers_platform::usage().1,
-                    "full_texture_bytes": a.textures.full_bytes(),
+                    "full_texture_bytes": a.decode.textures.full_bytes(),
                 }));
                 self.step = Step::Fit;
                 self.since = Instant::now();
@@ -198,7 +199,10 @@ impl ZoomRun {
             ctx.request_repaint();
             return;
         }
-        if a.textures.has((a.ids[self.rows[n - 1]], FULL)) {
+        if a.decode
+            .textures
+            .has((a.browse.ids[self.rows[n - 1]], FULL))
+        {
             ctx.request_repaint();
             return;
         }
@@ -215,16 +219,19 @@ impl ZoomRun {
         self.fit_since = None;
         if n < 5 {
             a.select(self.rows[n], Modifiers::NONE);
-            a.scroll_to = Some(ScrollTo::Center);
+            a.browse.scroll_to = Some(ScrollTo::Center);
             self.step = Step::Preview;
             self.since = Instant::now();
             return;
         }
-        let q = a.pool.queue.counts();
-        let p = PathCounts::snapshot(&a.pool);
+        let q = a.decode.pool.queue.counts();
+        let p = PathCounts::snapshot(&a.decode.pool);
         let peak = loupers_platform::usage().1;
-        let mut raw_extensions: Vec<String> =
-            self.rows.iter().map(|&i| ext(&a.files[i].path)).collect();
+        let mut raw_extensions: Vec<String> = self
+            .rows
+            .iter()
+            .map(|&i| ext(&a.browse.files[i].path))
+            .collect();
         raw_extensions.sort();
         raw_extensions.dedup();
         let within_400mb = peak > 0 && peak <= RSS_GATE_BYTES;
@@ -232,7 +239,7 @@ impl ZoomRun {
         let guardrails_passed = q.full_peak == 1
             && q.full_started == 5
             && q.preview_peak <= 2
-            && a.failed.is_empty()
+            && a.decode.failed.is_empty()
             && path_ok;
         let report = json!({
             "photos": self.results,
@@ -244,16 +251,16 @@ impl ZoomRun {
             "libraw_half_full": p.half,
             "libraw_full_demosaic": p.full_demosaic,
             "rendered_full": p.rendered,
-            "camera": a.files[self.rows[0]].info.camera,
-            "exif_resolution": a.files[self.rows[0]].info.resolution,
+            "camera": a.browse.files[self.rows[0]].info.camera,
+            "exif_resolution": a.browse.files[self.rows[0]].info.resolution,
             "peak_rss": peak,
             "rss_budget_bytes": RSS_GATE_BYTES,
             "within_400mb_gate": within_400mb,
             "full_peak": q.full_peak,
             "full_started": q.full_started,
             "preview_peak": q.preview_peak,
-            "full_texture_peak_bytes": a.textures.full_peak_bytes(),
-            "errors": a.failed.len(),
+            "full_texture_peak_bytes": a.decode.textures.full_peak_bytes(),
+            "errors": a.decode.failed.len(),
             "read_only": a.read_only,
             "guardrails_passed": guardrails_passed,
             "passed": within_400mb && guardrails_passed,
@@ -303,5 +310,5 @@ fn zoom_run_accepts_non_raf_raws() {
     );
     let run = ZoomRun::new(&mut app, dir.path().join("out.json"));
     assert_eq!(run.rows.len(), 5);
-    assert_eq!(app.selection.focus, Some(0));
+    assert_eq!(app.browse.selection.focus, Some(0));
 }

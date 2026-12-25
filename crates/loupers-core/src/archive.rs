@@ -43,6 +43,7 @@ pub struct Options {
     pub camera: bool,
     pub jpg: bool,
     pub dedupe: bool,
+    pub verify: bool,
     pub pattern: Pattern,
 }
 pub type Move = (PathBuf, PathBuf);
@@ -114,13 +115,25 @@ fn suffix<'a>(photo: &Photo, p: &'a Path) -> io::Result<&'a str> {
     };
     Ok(&name[tail.file_stem().unwrap().as_encoded_bytes().len()..])
 }
-fn targets(p: &Photo, base: &str, dir: &Path, jpg: bool) -> io::Result<Vec<Move>> {
-    let mut pairs = vec![];
-    for src in p.bundle() {
-        if !fs::symlink_metadata(&src)?.is_file() {
+fn checked_bundle(p: &Photo) -> io::Result<Vec<PathBuf>> {
+    let bundle = p.bundle();
+    for src in &bundle {
+        if !fs::symlink_metadata(src)?.is_file() {
             return Err(bad(src.display().to_string()));
         }
-        let tail = suffix(p, &src)?;
+    }
+    Ok(bundle)
+}
+fn targets(
+    p: &Photo,
+    bundle: &[PathBuf],
+    base: &str,
+    dir: &Path,
+    jpg: bool,
+) -> io::Result<Vec<Move>> {
+    let mut pairs = vec![];
+    for src in bundle {
+        let tail = suffix(p, src)?;
         let dest = if jpg
             && p.raw
             && COMPANION.contains(
@@ -136,7 +149,7 @@ fn targets(p: &Photo, base: &str, dir: &Path, jpg: bool) -> io::Result<Vec<Move>
             dir.to_owned()
         };
         let to = dest.join(format!("{base}{tail}"));
-        pairs.push((src, to))
+        pairs.push((src.clone(), to))
     }
     Ok(pairs)
 }
@@ -176,7 +189,13 @@ pub fn preview_cancellable(
             report(&state);
             return Ok(None);
         }
-        let moves = targets(p, &pat.base(p, i)?, p.path.parent().unwrap(), false)?;
+        let moves = targets(
+            p,
+            &checked_bundle(p)?,
+            &pat.base(p, i)?,
+            p.path.parent().unwrap(),
+            false,
+        )?;
         let mut conflict = false;
         for (from, to) in &moves {
             if from != to && taken(to) {
@@ -232,7 +251,7 @@ fn commit(moves: &[Move], mv: Exclusive) -> io::Result<()> {
             for r in rollback(&moves[..i], mv) {
                 errors.push(format!("Rollback {r}"));
             }
-            return Err(io::Error::other(errors.join("\n")));
+            return Err(io::Error::new(e.kind(), errors.join("\n")));
         }
     }
     Ok(())
@@ -397,12 +416,33 @@ impl Options {
     }
     pub fn plan(&self, p: &Photo, i: usize) -> io::Result<Vec<Move>> {
         let roots = self.roots()?;
+        let source = p.path.parent().unwrap().canonicalize()?;
+        self.plan_with(p, i, &checked_bundle(p)?, &source, &roots, |root, dst| {
+            let mut d = dst.parent().unwrap();
+            while d != root {
+                if d.is_symlink() {
+                    return Err(bad(d.display().to_string()));
+                }
+                d = d.parent().unwrap()
+            }
+            Ok(taken(dst))
+        })
+    }
+    // The planner only needs a bundle snapshot, normalized paths and a collision probe.
+    fn plan_with(
+        &self,
+        p: &Photo,
+        i: usize,
+        bundle: &[PathBuf],
+        source: &Path,
+        roots: &[PathBuf],
+        mut occupied: impl FnMut(&Path, &Path) -> io::Result<bool>,
+    ) -> io::Result<Vec<Move>> {
         let dir = self.dir(p)?;
         let name = self.pattern.base(p, i)?;
-        let source = p.path.parent().unwrap().canonicalize()?;
-        for root in &roots {
+        for root in roots {
             let dest = root.join(&dir);
-            if dest.starts_with(&source) {
+            if dest.starts_with(source) {
                 return Err(bad("Destination inside source"));
             }
         }
@@ -413,23 +453,18 @@ impl Options {
                 format!("{name}_{n}")
             };
             let mut all = vec![];
+            let mut conflict = false;
             let mut names = HashSet::new();
-            for root in &roots {
-                for pair in targets(p, &base, &root.join(&dir), self.jpg)? {
+            for root in roots {
+                for pair in targets(p, bundle, &base, &root.join(&dir), self.jpg)? {
                     if !names.insert(key(&pair.1)) {
                         return Err(bad("Duplicate target"));
                     }
-                    let mut d = pair.1.parent().unwrap();
-                    while d != root {
-                        if d.is_symlink() {
-                            return Err(bad(d.display().to_string()));
-                        }
-                        d = d.parent().unwrap()
-                    }
+                    conflict |= occupied(root, &pair.1)?;
                     all.push(pair)
                 }
             }
-            if !all.iter().any(|(_, dst)| taken(dst)) {
+            if !conflict {
                 return Ok(all);
             }
             if !self.dedupe {
@@ -445,22 +480,74 @@ pub struct Progress {
     pub skipped: usize,
     pub bytes: u64,
     pub current: String,
-    pub cancelled: bool,
+    pub verifying: bool,
+    pub verified_bytes: u64,
 }
+#[derive(Debug)]
+pub enum CopyError {
+    Cancelled(Progress),
+    Unsupported(io::Error),
+    Io(io::Error),
+    Mismatch(PathBuf),
+}
+impl From<io::Error> for CopyError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::Unsupported => Self::Unsupported(e),
+            _ => Self::Io(e),
+        }
+    }
+}
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled(_) => f.write_str("Copy cancelled"),
+            Self::Unsupported(e) | Self::Io(e) => e.fmt(f),
+            Self::Mismatch(path) => write!(f, "CRC32 verification failed: {}", path.display()),
+        }
+    }
+}
+impl std::error::Error for CopyError {}
+fn check_stop(stop: &AtomicBool, state: &Progress) -> Result<(), CopyError> {
+    if stop.load(Ordering::Acquire) {
+        Err(CopyError::Cancelled(state.clone()))
+    } else {
+        Ok(())
+    }
+}
+fn checksum(
+    mut file: impl Read,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    state: &mut Progress,
+    mut report: impl FnMut(&Progress),
+) -> Result<(u64, u32), CopyError> {
+    let mut hash = crc32fast::Hasher::new();
+    let mut read = 0;
+    loop {
+        check_stop(stop, state)?;
+        let n = file.read(buf)?;
+        if n == 0 {
+            return Ok((read, hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+        read += n as u64;
+        state.verified_bytes += n as u64;
+        report(state);
+    }
+}
+
 pub fn copy(
     files: &[Photo],
     opt: &Options,
     stop: &AtomicBool,
     mv: Exclusive,
     mut report: impl FnMut(&Progress),
-) -> io::Result<Progress> {
+) -> Result<Progress, CopyError> {
     let mut state = Progress::default();
     let mut buf = vec![0; 1024 * 1024];
     for (i, p) in files.iter().enumerate() {
-        if stop.load(Ordering::Acquire) {
-            state.cancelled = true;
-            break;
-        }
+        check_stop(stop, &state)?;
         let plan = opt.plan(p, i)?;
         if plan.is_empty() {
             state.skipped += 1;
@@ -470,8 +557,11 @@ pub fn copy(
         }
         let mut staged = vec![];
         let mut moves = vec![];
+        let mut checks = vec![];
         // Read each card file once and fan out each chunk to both temporary files.
         for src in p.bundle() {
+            check_stop(stop, &state)?;
+            let mut hash = opt.verify.then(crc32fast::Hasher::new);
             state.current = src.file_name().unwrap().to_string_lossy().into_owned();
             report(&state);
             let mut input = fs::File::open(&src)?;
@@ -481,7 +571,7 @@ pub fn copy(
                 let parent = dst.parent().unwrap();
                 fs::create_dir_all(parent)?;
                 if parent.canonicalize()? != parent {
-                    return Err(bad(parent.display().to_string()));
+                    return Err(bad(parent.display().to_string()).into());
                 }
                 let tmp = tempfile::Builder::new()
                     .prefix(".")
@@ -491,16 +581,16 @@ pub fn copy(
                 staged.push(tmp);
             }
             if start == staged.len() {
-                return Err(bad("Bundle changed"));
+                return Err(bad("Bundle changed").into());
             }
             loop {
-                if stop.load(Ordering::Acquire) {
-                    state.cancelled = true;
-                    return Ok(state);
-                }
+                check_stop(stop, &state)?;
                 let n = input.read(&mut buf)?;
                 if n == 0 {
                     break;
+                }
+                if let Some(h) = &mut hash {
+                    h.update(&buf[..n]);
                 }
                 for out in &mut staged[start..] {
                     out.write_all(&buf[..n])?
@@ -508,28 +598,116 @@ pub fn copy(
                 state.bytes += n as u64;
                 report(&state);
             }
+            if let Some(h) = hash {
+                checks.resize(staged.len(), (before.len(), h.finalize()));
+            }
             for out in &staged[start..] {
+                check_stop(stop, &state)?;
                 out.as_file().sync_all()?;
                 if out.as_file().metadata()?.len() != before.len()
                     || input.metadata()?.modified().ok() != before.modified().ok()
                 {
-                    return Err(bad("Source changed"));
+                    return Err(bad("Source changed").into());
                 }
             }
         }
         if moves.len() != plan.len() {
-            return Err(bad("Bundle changed"));
+            return Err(bad("Bundle changed").into());
         }
-        if stop.load(Ordering::Acquire) {
-            state.cancelled = true;
-            return Ok(state);
+        check_stop(stop, &state)?;
+        // Verify the entire bundle before publishing even the first file.
+        for ((tmp, dst), (len, expected)) in moves.iter().zip(checks) {
+            state.verifying = true;
+            state.current = dst.display().to_string();
+            report(&state);
+            check_stop(stop, &state)?;
+            let actual = checksum(
+                fs::File::open(tmp)?,
+                &mut buf,
+                stop,
+                &mut state,
+                &mut report,
+            )?;
+            if actual != (len, expected) {
+                return Err(CopyError::Mismatch(dst.clone()));
+            }
         }
-        if p.bundle().len() * opt.roots()?.len() != moves.len() {
-            return Err(bad("Bundle changed"));
+        state.verifying = false;
+        let bundle = p.bundle();
+        if bundle.len() * opt.roots()?.len() != moves.len()
+            || plan.iter().any(|(src, _)| !bundle.contains(src))
+        {
+            return Err(bad("Bundle changed").into());
         }
+        check_stop(stop, &state)?;
         commit(&moves, mv)?;
         state.copied += 1;
         report(&state)
     }
     Ok(state)
+}
+
+#[test]
+fn one_backup_conflict_renames_the_whole_bundle_without_disk() {
+    let p = Photo {
+        path: "card/A.raf".into(),
+        companions: vec!["card/A.jpg".into()],
+        raw: true,
+        video: false,
+        size: 0,
+        companion_size: 0,
+        modified: None,
+        info: Default::default(),
+        marks: Default::default(),
+        rejected: false,
+    };
+    let bundle = [
+        p.path.clone(),
+        p.companions[0].clone(),
+        "card/A.jpg.xmp".into(),
+    ];
+    let roots = ["first".into(), "second".into()];
+    let mut opt = Options {
+        jpg: true,
+        ..Default::default()
+    };
+    let plan = |opt: &Options| {
+        opt.plan_with(&p, 0, &bundle, Path::new("card"), &roots, |_, dst| {
+            Ok(dst == Path::new("second/JPG/A.jpg.xmp"))
+        })
+    };
+    assert!(plan(&opt).unwrap().is_empty());
+    opt.dedupe = true;
+    let moves = plan(&opt).unwrap();
+    assert_eq!(moves.len(), 6);
+    assert_eq!(moves[0].1, Path::new("first/A_1.raf"));
+    assert_eq!(moves[5].1, Path::new("second/JPG/A_1.jpg.xmp"));
+}
+
+#[test]
+fn readback_checksums_and_errors_without_disk() {
+    let run = |file: &mut dyn Read| {
+        checksum(
+            file,
+            &mut [0; 3],
+            &AtomicBool::new(false),
+            &mut Progress::default(),
+            |_| {},
+        )
+    };
+    assert_eq!(run(&mut &b"123456789"[..]).unwrap(), (9, 0xcbf43926));
+    assert_eq!(run(&mut io::empty()).unwrap(), (0, 0));
+    struct Broken(io::ErrorKind);
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    assert!(matches!(
+        run(&mut Broken(io::ErrorKind::Unsupported)),
+        Err(CopyError::Unsupported(_))
+    ));
+    assert!(
+        matches!(run(&mut Broken(io::ErrorKind::PermissionDenied)), Err(CopyError::Io(e)) if e.kind()==io::ErrorKind::PermissionDenied)
+    );
 }

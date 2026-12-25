@@ -66,12 +66,12 @@ impl Bench {
         }
     }
     pub fn tick(&mut self, ctx: &Context, a: &mut App, now: Instant, dt: f64, end: bool) {
-        let q = a.pool.queue.counts();
-        let settled = !a.browsing.busy() && a.pending.is_empty() && q.active == 0;
-        let scans_done = a.lib.meta_busy.load(Ordering::Acquire) == 0
-            && a.lib.index_busy.load(Ordering::Acquire) == 0;
+        let q = a.decode.pool.queue.counts();
+        let settled = !a.browse.loader.busy() && a.decode.pending.is_empty() && q.active == 0;
+        let scans_done = a.browse.lib.meta_busy.load(Ordering::Acquire) == 0
+            && a.browse.lib.index_busy.load(Ordering::Acquire) == 0;
         let r = &mut self.result;
-        if !settled && a.pending.is_empty() {
+        if !settled && a.decode.pending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(30))
         }
         match self.phase {
@@ -81,14 +81,18 @@ impl Bench {
                 ready(ctx)
             }
             Phase::Settle => {
-                if a.browsing.busy() {
+                if a.browse.loader.busy() {
                     return;
                 }
                 if r.get("first_frame_ms").is_none() {
                     r["first_frame_ms"] = json!((epoch() - self.launch) * 1000.);
-                    r["paired"] =
-                        json!(a.files.iter().filter(|p| !p.companions.is_empty()).count());
-                    r["photos"] = json!(a.files.len());
+                    r["paired"] = json!(a
+                        .browse
+                        .files
+                        .iter()
+                        .filter(|p| !p.companions.is_empty())
+                        .count());
+                    r["photos"] = json!(a.browse.files.len());
                     r["backend"] = json!(if cfg!(feature = "backend-wgpu") {
                         "wgpu"
                     } else {
@@ -124,14 +128,19 @@ impl Bench {
             Phase::Quiet => {
                 if settled && scans_done {
                     r["exif_count"] = json!(a
+                        .browse
                         .files
                         .iter()
                         .filter(|p| !p.info.camera.trim().is_empty())
                         .count());
-                    r["capture_count"] =
-                        json!(a.files.iter().filter(|p| !p.info.date.is_empty()).count());
-                    r["indexed"] = json!(a.lib.index.len());
-                    r["errors_a"] = json!(a.failed.len());
+                    r["capture_count"] = json!(a
+                        .browse
+                        .files
+                        .iter()
+                        .filter(|p| !p.info.date.is_empty())
+                        .count());
+                    r["indexed"] = json!(a.browse.lib.index.len());
+                    r["errors_a"] = json!(a.decode.failed.len());
                     r["scroll_peak_rss"] = json!(usage().1);
                     self.phase = Phase::Idle(now, usage().0);
                     let timer = ctx.clone();
@@ -176,8 +185,8 @@ impl Bench {
                 r["steady_cpu_pct"] = json!(pct);
                 r["steady_updates"] = json!(self.idle_frames);
                 // Simulate returning to the top and immediately changing folders mid-flight.
-                a.invalidate();
-                for i in 0..a.files.len().min(96) {
+                a.decode.invalidate();
+                for i in 0..a.browse.files.len().min(96) {
                     a.request(ctx, i, THUMB, Priority::Visible)
                 }
                 let begin = Instant::now();
@@ -191,12 +200,16 @@ impl Bench {
             Phase::Switch => {
                 if settled && scans_done {
                     r["settled_b"] = snapshot(a);
-                    r["errors_b"] = json!(a.failed.len());
-                    r["paired_b"] =
-                        json!(a.files.iter().filter(|p| !p.companions.is_empty()).count());
-                    r["photos_b"] = json!(a.files.len());
+                    r["errors_b"] = json!(a.decode.failed.len());
+                    r["paired_b"] = json!(a
+                        .browse
+                        .files
+                        .iter()
+                        .filter(|p| !p.companions.is_empty())
+                        .count());
+                    r["photos_b"] = json!(a.browse.files.len());
                     r["peak_rss"] = json!(usage().1);
-                    r["texture_peak"] = json!(a.textures.peak);
+                    r["texture_peak"] = json!(a.decode.textures.peak);
                     r["texture_cap"] = json!(textures::CAP);
                     for (k, p) in [("p50", 0.50), ("p95", 0.95), ("p99", 0.99)] {
                         r[k] = json!(percentile(self.frames.clone(), p));
@@ -217,11 +230,11 @@ impl Bench {
     }
 }
 fn snapshot(a: &App) -> Value {
-    let q = a.pool.queue.counts();
+    let q = a.decode.pool.queue.counts();
     json!({
         "rss":Host.process_rss_bytes(),
-        "ram":a.ram.stats().bytes_used,
-        "gpu":a.textures.bytes,
+        "ram":a.decode.ram.stats().bytes_used,
+        "gpu":a.decode.textures.bytes,
         "submitted":q.submitted,
         "completed":q.completed,
         "cancelled_before_decode":q.cancelled_before_decode,
@@ -259,7 +272,7 @@ impl Trials {
         self.done.store(0, Ordering::Relaxed);
         self.stop.store(false, Ordering::Relaxed);
         self.since = Instant::now();
-        a.similarity.run(
+        a.tasks.similarity.run(
             a,
             self.workers,
             self.stop.clone(),
@@ -295,8 +308,8 @@ impl Trials {
             if self.phase == 4 {
                 return true;
             }
-            a.similarity.clear();
-            a.ram.clear_all();
+            a.tasks.similarity.clear();
+            a.decode.ram.clear_all();
         } else {
             let graph = graph.unwrap();
             let key = match self.phase {
@@ -312,7 +325,7 @@ impl Trials {
 
             if self.phase == 2 {
                 // Simulate invalidations without touching the input directory.
-                for id in a.ids.iter_mut().step_by(100) {
+                for id in a.browse.ids.iter_mut().step_by(100) {
                     *id |= 1 << 63;
                 }
             }

@@ -44,8 +44,10 @@ pub fn sidecars(p: &Path) -> [PathBuf; 2] {
     [p.with_extension("xmp"), name.into()]
 }
 pub fn sidecar(p: &Path) -> PathBuf {
-    let [a, b] = sidecars(p);
-    if a.exists() || !b.exists() {
+    preferred_sidecar(sidecars(p), Path::exists)
+}
+pub(crate) fn preferred_sidecar([a, b]: [PathBuf; 2], exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if exists(&a) || !exists(&b) {
         a
     } else {
         b
@@ -117,8 +119,6 @@ pub fn scan(dir: &Path) -> std::io::Result<Vec<Photo>> {
 }
 pub fn scan_until(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<Vec<Photo>> {
     let mut paths = Vec::new();
-    let mut paired: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    let mut raws = HashSet::new();
     for e in fs::read_dir(dir)? {
         if cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
@@ -128,32 +128,15 @@ pub fn scan_until(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<V
         if !visible(&p) || !supported(&p) || !e.file_type()?.is_file() {
             continue;
         }
-        let ty = ext(&p);
-        if RAW.contains(&ty.as_str()) {
-            raws.insert(stem(&p));
-        }
-        if COMPANION.contains(&ty.as_str()) {
-            paired.entry(stem(&p)).or_default().push(p.clone());
-        }
         paths.push(p)
     }
-    paths.sort();
     let mut out = vec![];
-    for path in paths {
+    for (path, companions) in pair_paths(paths, &cancelled)? {
         if cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         let ty = ext(&path);
         let raw = RAW.contains(&ty.as_str());
-        if COMPANION.contains(&ty.as_str()) && raws.contains(&stem(&path)) {
-            continue;
-        }
-        let mut companions = if raw {
-            paired.remove(&stem(&path)).unwrap_or_default()
-        } else {
-            vec![]
-        };
-        companions.sort();
         let Ok(m) = path.metadata() else { continue };
         let companion_size = companions
             .iter()
@@ -172,6 +155,47 @@ pub fn scan_until(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<V
             marks: Marks::default(),
             rejected: false,
         })
+    }
+    Ok(out)
+}
+
+// Input is a snapshot of supported files from a single directory.
+fn pair_paths(
+    mut paths: Vec<PathBuf>,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let mut paired: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut raws = HashSet::new();
+    for p in &paths {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let ty = ext(p);
+        if RAW.contains(&ty.as_str()) {
+            raws.insert(stem(p));
+        }
+        if COMPANION.contains(&ty.as_str()) {
+            paired.entry(stem(p)).or_default().push(p.clone());
+        }
+    }
+    paths.sort();
+    let mut out = vec![];
+    for path in paths {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let ty = ext(&path);
+        let raw = RAW.contains(&ty.as_str());
+        if COMPANION.contains(&ty.as_str()) && raws.contains(&stem(&path)) {
+            continue;
+        }
+        let mut companions = if raw {
+            paired.remove(&stem(&path)).unwrap_or_default()
+        } else {
+            vec![]
+        };
+        companions.sort();
+        out.push((path, companions));
     }
     Ok(out)
 }
@@ -319,5 +343,23 @@ fn burst_across_midnight() {
         capture_seconds("2024-03-01 00:00:01").unwrap()
             - capture_seconds("2024:02:29 23:59:59").unwrap(),
         2
+    );
+}
+
+#[test]
+fn pairing_is_case_insensitive_and_stable_without_disk() {
+    let paired = pair_paths(
+        ["Z.jpg", "a.JPG", "A.RAF", "A.hif"]
+            .map(PathBuf::from)
+            .to_vec(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        paired,
+        vec![
+            ("A.RAF".into(), vec!["A.hif".into(), "a.JPG".into()]),
+            ("Z.jpg".into(), vec![])
+        ]
     );
 }

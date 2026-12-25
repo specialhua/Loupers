@@ -99,9 +99,11 @@ Implemented and [tested with 1,000 synthetic groups](PHASE3.md). Manual side-by-
 
 ### Phase 4 — Verify copies and simplify failure handling
 
-- [ ] **Offer optional copy verification.** Compute CRC32 on the source stream, then reread each staged destination before committing the bundle. Test cancellation and same-length corruption in either copy. Explain the extra reads and that verification checks agreement with the bytes read from the card.
-- [ ] **Separate UI responsibilities.** Group browsing, decode and task state within `App`. Use typed errors for cancellation, unsupported operations and I/O failures.
-- [ ] **Isolate domain rules.** Separate catalog, XMP and archive planning decisions from filesystem execution. Keep the four-crate dependency graph and test pure decisions without filesystem fixtures.
+Implemented in the working tree. See [Phase 4 verification and failure tests](PHASE4.md).
+
+- [x] **Offer optional copy verification.** Compute CRC32 on the source stream, then reread each staged destination before committing the bundle. Test cancellation and same-length corruption in either copy. Explain the extra reads and that verification checks agreement with the bytes read from the card.
+- [x] **Separate UI responsibilities.** Group browsing, decode and task state within `App`. Use typed errors for cancellation, unsupported operations and I/O failures.
+- [x] **Isolate domain rules.** Separate catalog, XMP and archive planning decisions from filesystem execution. Keep the four-crate dependency graph and test pure decisions without filesystem fixtures.
 
 ### Phase 5 — Lower the cost of high-resolution inspection
 

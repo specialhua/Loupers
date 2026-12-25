@@ -54,6 +54,7 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 - **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
 - The similarity scan runs in the background. It reuses unchanged photos in the current folder and regroups at 50%, 65%, 75% or 90% without decoding again. See the [10,000-photo benchmark](docs/PHASE2.md).
 - **SD card dual-backup ingest & batch rename** — `Copy to…` with date/event/camera/`JPG/` folder rules and optional simultaneous backup, plus background pre-flight collision-checked batch rename with reverse-order rollback on cancel/failure
+  - **Verify copies (CRC32)** is off by default. Loupers reads each destination back once before publishing the photo, companions and sidecars. This takes extra time. The check compares each copy with the bytes read from the card. It cannot detect damage already present in those bytes. Cancellation or a mismatch during verification discards the current bundle and leaves earlier copies in place.
 - **Native themes & bilingual UI** — Follow System / Dark / Light themes, built-in `English` & `简体中文`
 
 ## Measured Performance (`v0.1.0`)

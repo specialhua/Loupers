@@ -203,14 +203,14 @@ impl App {
             .map(|(i, _)| i)
     }
     pub(crate) fn accept_root(&mut self, ctx: &Context, path: Option<PathBuf>) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
         if let Some(p) = path {
             if !self.settings.roots.contains(&p) {
                 self.settings.roots.push(p.clone());
-                self.lib.input.clear();
-                self.lib.root_states.insert(
+                self.browse.lib.input.clear();
+                self.browse.lib.root_states.insert(
                     p.clone(),
                     library::RootState {
                         kind: library::SourceKind::Folder,
@@ -218,11 +218,11 @@ impl App {
                         online: Some(true),
                     },
                 );
-                if let Some(w) = &mut self.lib.watcher {
+                if let Some(w) = &mut self.browse.lib.watcher {
                     w.add(&p);
                 }
-                self.lib.refresh(ctx, &self.settings.roots);
-                self.lib.probe_roots(ctx, &self.settings.roots);
+                self.browse.lib.refresh(ctx, &self.settings.roots);
+                self.browse.lib.probe_roots(ctx, &self.settings.roots);
                 self.folder(p);
                 return;
             }
@@ -230,25 +230,26 @@ impl App {
         self.status = self.lang().missing().into();
     }
     pub(crate) fn remove_root(&mut self, ctx: &Context, i: usize) {
-        if i >= self.settings.roots.len() || self.sheet.has_job() {
+        if i >= self.settings.roots.len() || self.tasks.sheet.has_job() {
             return;
         }
         let root = self.settings.roots.remove(i);
         self.settings.sources.retain(|s| s.path != root);
-        self.lib.root_states.remove(&root);
-        if let Some(w) = &mut self.lib.watcher {
+        self.browse.lib.root_states.remove(&root);
+        if let Some(w) = &mut self.browse.lib.watcher {
             w.remove(&root)
         }
-        self.lib.children.clear();
-        self.lib.index.retain(|(_, p)| !p.starts_with(&root));
-        self.lib.refresh(ctx, &self.settings.roots);
+        self.browse.lib.children.clear();
+        self.browse.lib.index.retain(|(_, p)| !p.starts_with(&root));
+        self.browse.lib.refresh(ctx, &self.settings.roots);
         if self.settings.last == root || self.settings.last.starts_with(&root) {
             let fallback = self
                 .settings
                 .roots
                 .iter()
                 .find(|r| {
-                    self.lib
+                    self.browse
+                        .lib
                         .root_states
                         .get(*r)
                         .is_some_and(library::RootState::is_online)
@@ -256,6 +257,7 @@ impl App {
                 .or_else(|| {
                     self.settings.roots.iter().find(|r| {
                         !self
+                            .browse
                             .lib
                             .root_states
                             .get(*r)
@@ -270,20 +272,21 @@ impl App {
         self.save();
     }
     pub(crate) fn navigate(&mut self, ctx: &Context, target: NavTarget) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
         match target {
             NavTarget::Root(i) => {
                 if let Some(root) = self.settings.roots.get(i).cloned() {
                     let was_offline = self
+                        .browse
                         .lib
                         .root_states
                         .get(&root)
                         .is_some_and(library::RootState::is_offline);
                     self.folder(root);
                     if was_offline {
-                        self.lib.probe_roots(ctx, &self.settings.roots);
+                        self.browse.lib.probe_roots(ctx, &self.settings.roots);
                     }
                 }
             }
@@ -291,11 +294,17 @@ impl App {
                 self.folder(p);
             }
             NavTarget::SearchHit(p) => {
-                if self.lib.children.values().any(|dirs| dirs.contains(&p)) {
+                if self
+                    .browse
+                    .lib
+                    .children
+                    .values()
+                    .any(|dirs| dirs.contains(&p))
+                {
                     self.folder(p);
                 } else if let Some(parent) = p.parent() {
                     self.folder(parent.to_owned());
-                    self.browsing.focus = Some(p);
+                    self.browse.loader.focus = Some(p);
                 }
             }
         }
@@ -317,7 +326,7 @@ impl App {
             })
             .frame(Frame::new().inner_margin(Margin::ZERO).fill(pal.sidebar_bg))
             .show(ctx, |ui| {
-                if self.sheet.active() {
+                if self.tasks.sheet.active() {
                     ui.disable();
                 }
                 let count = self.settings.roots.len();
@@ -342,7 +351,7 @@ impl App {
                             chrome::menu(ui, Icon::More, l.path(), false, true, |ui| {
                                 ui.label(l.path());
                                 let input = ui.add(
-                                    TextEdit::singleline(&mut self.lib.input)
+                                    TextEdit::singleline(&mut self.browse.lib.input)
                                         .desired_width(230.)
                                         .hint_text(l.folder()),
                                 );
@@ -350,7 +359,7 @@ impl App {
                                     || input.lost_focus()
                                         && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter))
                                 {
-                                    add = Some(PathBuf::from(self.lib.input.trim()));
+                                    add = Some(PathBuf::from(self.browse.lib.input.trim()));
                                     ui.memory_mut(|m| m.close_popup())
                                 }
                             });
@@ -383,16 +392,16 @@ impl App {
                         });
                         ui.add_space(8.);
                         ui.add(
-                            TextEdit::singleline(&mut self.lib.search)
+                            TextEdit::singleline(&mut self.browse.lib.search)
                                 .desired_width(ui.available_width())
                                 .hint_text(l.search()),
                         );
-                        if !self.lib.search.is_empty() {
+                        if !self.browse.lib.search.is_empty() {
                             ScrollArea::vertical()
                                 .max_height(192.)
                                 .id_salt("results")
                                 .show(ui, |ui| {
-                                    for path in self.lib.matches() {
+                                    for path in self.browse.lib.matches() {
                                         if ui
                                             .selectable_label(
                                                 false,
@@ -415,8 +424,12 @@ impl App {
                                 let fallback_state = library::RootState::default();
                                 for (idx, p) in self.settings.roots.iter().enumerate() {
                                     ui.add_space(4.);
-                                    let state =
-                                        self.lib.root_states.get(p).unwrap_or(&fallback_state);
+                                    let state = self
+                                        .browse
+                                        .lib
+                                        .root_states
+                                        .get(p)
+                                        .unwrap_or(&fallback_state);
                                     library::root_tree(
                                         ui,
                                         idx,
@@ -424,7 +437,7 @@ impl App {
                                         state,
                                         &self.settings.last,
                                         l,
-                                        &mut self.lib.children,
+                                        &mut self.browse.lib.children,
                                         &mut go,
                                     );
                                 }
@@ -432,9 +445,9 @@ impl App {
                     });
             });
         if refresh {
-            self.lib.children.clear();
-            self.lib.probe_roots(ctx, &self.settings.roots);
-            self.lib.refresh(ctx, &self.settings.roots);
+            self.browse.lib.children.clear();
+            self.browse.lib.probe_roots(ctx, &self.settings.roots);
+            self.browse.lib.refresh(ctx, &self.settings.roots);
         }
         if let Some(path) = add {
             self.add_root(ctx, path);
@@ -471,7 +484,7 @@ impl App {
             .exact_width(width)
             .frame(Frame::new().fill(pal.canvas_bg))
             .show(ctx, |ui| {
-                if let Some(i) = self.selection.focus {
+                if let Some(i) = self.browse.selection.focus {
                     if self.mode() == ViewMode::Preview {
                         self.review.hover = None;
                         self.single(ui, i)
@@ -480,7 +493,7 @@ impl App {
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.weak(if self.order.is_empty() {
+                        ui.weak(if self.browse.order.is_empty() {
                             l.empty()
                         } else {
                             l.preview()
@@ -496,10 +509,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let pal = Palette::get(&ctx);
         let l = self.lang();
-        let p = &self.files[i];
-        let id = self.ids[i];
+        let p = &self.browse.files[i];
+        let id = self.browse.ids[i];
         let video = p.video;
-        let loaded = self.textures.full(id).map(|(v, _)| v);
+        let loaded = self.decode.textures.full(id).map(|(v, _)| v);
         TopBottomPanel::bottom(if quick { "quick-readout" } else { "readout" })
             .default_height(62.)
             .frame(
@@ -532,9 +545,10 @@ impl App {
             return;
         }
         let preview = self
+            .decode
             .textures
             .get((id, PREVIEW))
-            .or_else(|| self.textures.get((id, THUMB)));
+            .or_else(|| self.decode.textures.get((id, THUMB)));
         let (zoom_val, pan_val) = if quick {
             (&mut self.quick.zoom, &mut self.quick.pan)
         } else {
@@ -549,7 +563,7 @@ impl App {
         if quick && toggled {
             self.quick.ignore_scroll = true;
         }
-        let full = self.textures.full(id);
+        let full = self.decode.textures.full(id);
         let Some(s) = full
             .map(|v| v.0)
             .or_else(|| preview.as_ref().map(TextureHandle::size_vec2))
@@ -658,19 +672,19 @@ impl App {
         let Some(i) = self.quick.photo else {
             return;
         };
-        if i >= self.files.len() || self.mode() != ViewMode::Grid {
+        if i >= self.browse.files.len() || self.mode() != ViewMode::Grid {
             self.close_quick_look();
             return;
         }
         let pal = Palette::get(ctx);
         let l = self.lang();
-        let pos = self.order.iter().position(|&x| x == i);
+        let pos = self.browse.order.iter().position(|&x| x == i);
         let Some(pos) = pos else {
             self.close_quick_look();
             return;
         };
-        let total = self.order.len();
-        let name = self.files[i].name();
+        let total = self.browse.order.len();
+        let name = self.browse.files[i].name();
         let card = viewport.shrink2(vec2(
             (viewport.width() * 0.035).clamp(12., 32.),
             (viewport.height() * 0.035).clamp(10., 24.),
@@ -713,7 +727,7 @@ impl App {
                 let inner = card.shrink(1.);
                 ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                     ui.set_clip_rect(inner);
-                    if self.sheet.active() {
+                    if self.tasks.sheet.active() {
                         ui.disable();
                     }
                     TopBottomPanel::top("quick-header")
@@ -774,10 +788,10 @@ impl App {
         CentralPanel::default()
             .frame(Frame::new().fill(pal.grid_bg).inner_margin(6))
             .show(ctx, |ui| {
-                if self.order.is_empty() {
+                if self.browse.order.is_empty() {
                     self.plan(ctx, vec![], vec![]);
                     ui.centered_and_justified(|ui| {
-                        ui.weak(if self.files.is_empty() {
+                        ui.weak(if self.browse.files.is_empty() {
                             l.empty()
                         } else {
                             l.none()
@@ -803,7 +817,9 @@ impl App {
                 };
                 // One partially visible row plus one prefetched row on either side.
                 let slots = self.cols * ((ui.available_height() / row_h).ceil() as usize + 3);
-                self.textures.reserve_grid(slots.min(self.order.len()));
+                self.decode
+                    .textures
+                    .reserve_grid(slots.min(self.browse.order.len()));
                 let mut rows = vec![];
                 let mut groups = vec![];
                 let mut y = 0.;
@@ -811,14 +827,16 @@ impl App {
                 let mut target = None;
                 let height = ui.available_height();
                 let salt = (if strip { "strip" } else { "grid" }, &self.settings.last);
-                let request = self.scroll_to.take();
-                let focus = self.selection.focus.filter(|_| request.is_some());
-                while start < self.order.len() {
-                    let mut end = self.order.len();
-                    if self.filter.sort == Sort::Capture {
-                        let day = self.files[self.order[start]].day();
+                let request = self.browse.scroll_to.take();
+                let focus = self.browse.selection.focus.filter(|_| request.is_some());
+                while start < self.browse.order.len() {
+                    let mut end = self.browse.order.len();
+                    if self.browse.filter.sort == Sort::Capture {
+                        let day = self.browse.files[self.browse.order[start]].day();
                         end = start + 1;
-                        while end < self.order.len() && day == self.files[self.order[end]].day() {
+                        while end < self.browse.order.len()
+                            && day == self.browse.files[self.browse.order[end]].day()
+                        {
                             end += 1
                         }
                         groups.push((
@@ -829,7 +847,7 @@ impl App {
                     }
                     for a in (start..end).step_by(self.cols) {
                         let b = (a + self.cols).min(end);
-                        if focus.is_some_and(|id| self.order[a..b].contains(&id)) {
+                        if focus.is_some_and(|id| self.browse.order[a..b].contains(&id)) {
                             target = match request {
                                 Some(ScrollTo::Center) => Some(y + (row_h - height) * 0.5),
                                 Some(ScrollTo::Reveal) => {
@@ -904,7 +922,7 @@ impl App {
                     let ids = |slice: &[(f32, usize, usize)]| {
                         slice
                             .iter()
-                            .flat_map(|&(_, s, e)| self.order[s..e].iter().copied())
+                            .flat_map(|&(_, s, e)| self.browse.order[s..e].iter().copied())
                             .collect::<Vec<_>>()
                     };
                     let visible = ids(&rows[a..b]);
@@ -925,7 +943,7 @@ impl App {
                     let width = (ui.available_width() - 8.) / self.cols as f32;
                     for &(top, s, e) in &rows[a..b] {
                         for n in s..e {
-                            let i = self.order[n];
+                            let i = self.browse.order[n];
                             let cell = Rect::from_min_size(
                                 origin + vec2((n - s) as f32 * width, top),
                                 vec2(width, row_h),
@@ -963,11 +981,11 @@ impl App {
     fn cell(&mut self, ui: &mut Ui, i: usize, r: Rect) {
         let pal = Palette::get(ui.ctx());
         let l = self.lang();
-        let id = self.ids[i];
+        let id = self.browse.ids[i];
         let resp = ui.interact(r, ui.id().with(id), Sense::click());
-        let p = &self.files[i];
+        let p = &self.browse.files[i];
         let paint = ui.painter_at(r);
-        let bg = if self.selection.ids.contains(&i) {
+        let bg = if self.browse.selection.ids.contains(&i) {
             pal.card_selected
         } else if resp.hovered() {
             pal.card_hover
@@ -975,12 +993,12 @@ impl App {
             pal.card_bg
         };
         paint.rect_filled(r, 4., bg);
-        if self.selection.focus == Some(i) {
+        if self.browse.selection.focus == Some(i) {
             paint.rect_stroke(r, 4., Stroke::new(1_f32, pal.accent), StrokeKind::Inside);
         }
         let mut image = r.shrink(6.);
         image.max.y -= 36.;
-        if let Some(t) = self.textures.get((id, THUMB)) {
+        if let Some(t) = self.decode.textures.get((id, THUMB)) {
             draw(&paint, image, t)
         } else {
             paint.rect_filled(image.shrink(5.), 3., pal.card_placeholder);
@@ -1045,7 +1063,7 @@ impl App {
             Align2::CENTER_BOTTOM,
             name,
             FontId::proportional(11.),
-            if self.selection.ids.contains(&i) {
+            if self.browse.selection.ids.contains(&i) {
                 pal.text_on_selected
             } else {
                 pal.text_primary
@@ -1070,7 +1088,7 @@ impl App {
         } else if resp.clicked() {
             self.select(i, ui.input(|i| i.modifiers))
         }
-        if resp.secondary_clicked() && !self.selection.ids.contains(&i) {
+        if resp.secondary_clicked() && !self.browse.selection.ids.contains(&i) {
             self.select(i, Modifiers::NONE)
         }
         resp.context_menu(|ui| {

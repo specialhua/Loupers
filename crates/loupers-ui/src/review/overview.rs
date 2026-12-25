@@ -100,9 +100,9 @@ impl App {
         *group
             .iter()
             .min_by_key(|&&i| {
-                let p = &self.files[i];
+                let p = &self.browse.files[i];
                 (
-                    self.failed.contains(&(self.ids[i], THUMB)),
+                    self.decode.failed.contains(&(self.browse.ids[i], THUMB)),
                     p.rejected,
                     !self.review.board.kept.contains(&i),
                     std::cmp::Reverse(p.marks.rating.max(0)),
@@ -113,10 +113,10 @@ impl App {
 
     fn progress(&self, index: usize) -> Filter {
         let group = &self.review.groups[index];
-        if group.iter().all(|&i| self.files[i].rejected) {
+        if group.iter().all(|&i| self.browse.files[i].rejected) {
             Filter::Rejected
         } else if group.iter().any(|&i| {
-            let p = &self.files[i];
+            let p = &self.browse.files[i];
             self.review.board.kept.contains(&i)
                 || p.rejected
                 || p.marks.rating > 0
@@ -133,7 +133,7 @@ impl App {
             Filter::All => true,
             Filter::Starred => self.review.groups[k]
                 .iter()
-                .any(|&i| self.files[i].marks.rating > 0),
+                .any(|&i| self.browse.files[i].marks.rating > 0),
             Filter::Reviewed => self.progress(k) != Filter::New,
             filter => self.progress(k) == filter,
         }
@@ -141,12 +141,12 @@ impl App {
 
     fn focus_frame(&mut self, pos: usize) {
         let i = self.review.group()[pos];
-        self.selection.focus = Some(i);
+        self.browse.selection.focus = Some(i);
         self.set_page(pos / 4);
-        self.selection.focus = Some(i);
-        self.selection.anchor = Some(i);
+        self.browse.selection.focus = Some(i);
+        self.browse.selection.anchor = Some(i);
         if self.review.overview() {
-            self.selection.ids.insert(i);
+            self.browse.selection.ids.insert(i);
         }
     }
 
@@ -186,6 +186,7 @@ impl App {
             return;
         }
         let pos = self
+            .browse
             .selection
             .focus
             .and_then(|i| self.review.group().iter().position(|&j| j == i))
@@ -220,7 +221,7 @@ impl App {
                 .review
                 .group()
                 .iter()
-                .all(|&j| self.files[j].rejected == (j != i))
+                .all(|&j| self.browse.files[j].rejected == (j != i))
         {
             return;
         }
@@ -238,7 +239,7 @@ impl App {
         self.review
             .group()
             .iter()
-            .position(|&i| Some(i) == self.selection.focus)
+            .position(|&i| Some(i) == self.browse.selection.focus)
             .unwrap_or(0)
     }
 
@@ -386,7 +387,7 @@ impl App {
     pub(super) fn draw_overview(&mut self, ctx: &Context) {
         let l = self.lang();
         TopBottomPanel::bottom("burst-filter").show(ctx, |ui| {
-            if self.sheet.active() {
+            if self.tasks.sheet.active() {
                 ui.disable();
             }
             ui.horizontal_wrapped(|ui| {
@@ -437,7 +438,7 @@ impl App {
         let mut near = vec![];
         let mut hovered = None;
         CentralPanel::default().show(ctx, |ui| {
-            if self.sheet.active() {
+            if self.tasks.sheet.active() {
                 ui.disable();
             }
             if list.is_empty() {
@@ -480,7 +481,7 @@ impl App {
                     let start = (viewport.min.y / row_height).floor() as usize;
                     let end = ((viewport.max.y / row_height).ceil() as usize).min(rows);
                     let range = start.saturating_sub(1) * cols..((end + 1) * cols).min(list.len());
-                    self.textures.reserve_grid(range.len() + 3);
+                    self.decode.textures.reserve_grid(range.len() + 3);
                     for slot in range {
                         let k = list[slot];
                         let row = slot / cols;
@@ -557,14 +558,16 @@ impl App {
         }
         paint.rect_filled(image, 3., pal.canvas_bg);
         if let Some(t) = self
+            .decode
             .textures
-            .get((self.ids[photo], PREVIEW))
+            .get((self.browse.ids[photo], PREVIEW))
             .or_else(|| {
-                self.textures
-                    .get((self.ids[photo], DecodeTier::Preview1024))
+                self.decode
+                    .textures
+                    .get((self.browse.ids[photo], DecodeTier::Preview1024))
             })
-            .or_else(|| self.textures.get((self.ids[photo], THUMB)))
-            .or_else(|| self.textures.get((self.ids[cover], THUMB)))
+            .or_else(|| self.decode.textures.get((self.browse.ids[photo], THUMB)))
+            .or_else(|| self.decode.textures.get((self.browse.ids[cover], THUMB)))
         {
             views::draw(&paint, image, t);
         }
@@ -596,7 +599,7 @@ impl App {
                 _ => pal.text_secondary,
             },
         );
-        let p = &self.files[photo];
+        let p = &self.browse.files[photo];
         paint.text(
             pos2(image.left(), y + 19.),
             Align2::LEFT_CENTER,
@@ -725,22 +728,22 @@ mod tests {
         render(&mut a, vec![]);
         assert_eq!(a.tiles(), [2, 3, 4, 5]);
         number(&mut a, 6);
-        assert_eq!(a.selection.focus, Some(7));
+        assert_eq!(a.browse.selection.focus, Some(7));
         assert_eq!(a.tiles(), [6, 7]);
         a.regroup(90);
         assert!(a.review.overview());
         key(&mut a, K::Enter);
         assert!(a.tiles().is_empty());
         a.regroup(75);
-        assert_eq!(a.selection.focus, Some(7));
+        assert_eq!(a.browse.selection.focus, Some(7));
     }
 
     #[test]
     fn column_controls_resize_cards_and_refine_only_the_hovered_frame() {
         let (_tmp, mut a) = fixture(1);
         a.settings.columns = 2;
-        a.files.resize(200, a.files[0].clone());
-        a.ids = (1..=200).collect();
+        a.browse.files.resize(200, a.browse.files[0].clone());
+        a.browse.ids = (1..=200).collect();
         let mut graph = Graph::new(200);
         for i in (0..200).step_by(2) {
             graph.link(i, i + 1, 1.);
@@ -770,18 +773,22 @@ mod tests {
                 render(&mut a, vec![]);
             }
             assert_eq!(a.review.scrub_detail(), (n <= 3).then_some(121));
-            assert!(a.pending.iter().all(|k| k.1 != FULL));
-            assert_eq!(a.selection.focus, Some(120));
+            assert!(a.decode.pending.iter().all(|k| k.1 != FULL));
+            assert_eq!(a.browse.selection.focus, Some(120));
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(3);
-        while !a.textures.has((a.ids[121], DecodeTier::Preview1024)) {
+        while !a
+            .decode
+            .textures
+            .has((a.browse.ids[121], DecodeTier::Preview1024))
+        {
             assert!(
                 Instant::now() < deadline,
                 "pending {:?}, failed {:?}, hover {:?}, thumb {}",
-                a.pending,
-                a.failed,
+                a.decode.pending,
+                a.decode.failed,
                 a.review.scrub_detail(),
-                a.textures.has((a.ids[121], THUMB))
+                a.decode.textures.has((a.browse.ids[121], THUMB))
             );
             render(&mut a, vec![]);
         }
@@ -800,8 +807,8 @@ mod tests {
     #[test]
     fn wheel_scrolls_over_cards_without_moving_focus() {
         let (_tmp, mut a) = fixture(1);
-        a.files.resize(200, a.files[0].clone());
-        a.ids = (1..=200).collect();
+        a.browse.files.resize(200, a.browse.files[0].clone());
+        a.browse.ids = (1..=200).collect();
         let mut graph = Graph::new(200);
         for i in (0..200).step_by(2) {
             graph.link(i, i + 1, 1.);
@@ -809,7 +816,7 @@ mod tests {
         a.review.graph = Some(graph);
         a.regroup(75);
         render(&mut a, vec![]);
-        let focus = a.selection.focus;
+        let focus = a.browse.selection.focus;
         for (x, unit) in [(100., MouseWheelUnit::Line), (900., MouseWheelUnit::Point)] {
             render(&mut a, vec![Event::PointerMoved(pos2(x, 280.))]);
             let before = a.review.board.offset;
@@ -825,16 +832,16 @@ mod tests {
                 a.review.board.offset > before,
                 "wheel over x={x} did not scroll"
             );
-            assert_eq!(a.selection.focus, focus);
-            assert!(a.pending.iter().all(|k| k.1 == THUMB));
+            assert_eq!(a.browse.selection.focus, focus);
+            assert!(a.decode.pending.iter().all(|k| k.1 == THUMB));
         }
     }
 
     #[test]
     fn thousand_groups_keyboard_scrub_keep_and_regroup() {
         let (_tmp, mut a) = fixture(1);
-        a.files.resize(6000, a.files[0].clone());
-        a.ids = (1..=6000).collect();
+        a.browse.files.resize(6000, a.browse.files[0].clone());
+        a.browse.ids = (1..=6000).collect();
         let mut graph = Graph::new(6000);
         for seed in (0..6000).step_by(6) {
             for j in 1..6 {
@@ -849,16 +856,19 @@ mod tests {
         assert_eq!(a.review.index, 900);
         render(&mut a, vec![]);
         assert!(a.review.board.offset > 40000.);
-        assert!(a.pending.len() < 40 && a.pending.iter().all(|k| k.1 == THUMB));
+        assert!(a.decode.pending.len() < 40 && a.decode.pending.iter().all(|k| k.1 == THUMB));
         let offset = a.review.board.offset;
-        let focus = a.selection.focus;
+        let focus = a.browse.selection.focus;
         let card = a.review.board.test_card.unwrap();
         let pt = pos2(card.right() - 16., card.center().y);
         render(&mut a, vec![Event::PointerMoved(pt)]);
-        assert!(a.pending.contains(&(a.ids[5405], THUMB)) || a.textures.has((a.ids[5405], THUMB)));
-        assert_eq!(a.selection.focus, focus);
+        assert!(
+            a.decode.pending.contains(&(a.browse.ids[5405], THUMB))
+                || a.decode.textures.has((a.browse.ids[5405], THUMB))
+        );
+        assert_eq!(a.browse.selection.focus, focus);
         assert_eq!(a.cover(900), 5400);
-        assert!(a.pending.iter().all(|k| k.1 == THUMB));
+        assert!(a.decode.pending.iter().all(|k| k.1 == THUMB));
         render(&mut a, vec![Event::PointerGone]);
         key(&mut a, K::ArrowRight);
         assert_eq!(a.review.index, 901);
@@ -875,11 +885,11 @@ mod tests {
         key(&mut a, K::Escape);
         assert!(a.review.overview());
         assert_eq!(a.review.board.offset, offset);
-        assert_eq!(a.selection.focus, Some(5405));
+        assert_eq!(a.browse.selection.focus, Some(5405));
         assert_eq!(a.cover(900), 5405);
-        assert!(a.files[5400..5405].iter().all(|p| p.rejected));
+        assert!(a.browse.files[5400..5405].iter().all(|p| p.rejected));
         assert!(a.progress(900) == Filter::Reviewed);
-        assert!(a.textures.peak <= textures::CAP);
+        assert!(a.decode.textures.peak <= textures::CAP);
         key(&mut a, K::G);
         assert_eq!(a.tiles(), [5404, 5405]);
         key(&mut a, K::CloseBracket);
@@ -887,11 +897,11 @@ mod tests {
         key(&mut a, K::OpenBracket);
         key(&mut a, K::G);
         a.regroup(65);
-        assert_eq!(a.selection.focus, Some(5405));
+        assert_eq!(a.browse.selection.focus, Some(5405));
         a.regroup(90);
         // Frames 5404 and 5406 are equally near. Prefer the earlier group.
         assert_eq!(a.review.index, 900);
-        assert_eq!(a.selection.focus, Some(5400));
+        assert_eq!(a.browse.selection.focus, Some(5400));
         assert!(a.progress(900) == Filter::Rejected);
         a.review.board.filter = Filter::Rejected;
         assert_eq!(a.filtered_groups(), [900]);
@@ -909,11 +919,11 @@ mod tests {
         a.review.graph = Some(graph);
         a.regroup(75);
         assert_eq!(a.cover(0), 1);
-        a.files[0].marks.rating = 5;
+        a.browse.files[0].marks.rating = 5;
         assert_eq!(a.cover(0), 0);
-        a.failed.insert((a.ids[0], THUMB));
+        a.decode.failed.insert((a.browse.ids[0], THUMB));
         assert_eq!(a.cover(0), 1);
-        a.failed.clear();
+        a.decode.failed.clear();
         a.review.board.filter = Filter::Starred;
         assert_eq!(a.filtered_groups(), [0]);
         a.review.board.filter = Filter::New;
@@ -924,10 +934,10 @@ mod tests {
         a.review.board.advance = true;
         a.act(Action::Keep);
         assert_eq!(a.review.index, 1);
-        a.files[0].rejected = false;
+        a.browse.files[0].rejected = false;
         assert_eq!(a.cover(0), 2);
         a.regroup(50);
-        assert_eq!(a.selection.focus, Some(3));
+        assert_eq!(a.browse.selection.focus, Some(3));
         a.regroup(75);
         assert_eq!(a.review.index, 1);
     }
@@ -945,15 +955,15 @@ mod tests {
         a.act(Action::Open);
         a.review.board.advance = true;
         a.settings.persist_reject = true;
-        let original = a.files[2].path.clone();
-        a.files[2].path.set_file_name("missing.jpg");
+        let original = a.browse.files[2].path.clone();
+        a.browse.files[2].path.set_file_name("missing.jpg");
         for retry in [false, true] {
             a.act(Action::Keep);
-            assert!(a.sheet.has_job());
+            assert!(a.tasks.sheet.has_job());
             assert_eq!(a.review.index, 0);
             let ctx = a.ctx.clone();
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
-            while a.sheet.has_job() {
+            while a.tasks.sheet.has_job() {
                 assert!(Instant::now() < deadline);
                 let _ = ctx.run(Default::default(), |ctx| {
                     a.poll_active_job(ctx);
@@ -961,16 +971,19 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(!a.review.keeping());
-            assert!(a.files[1].rejected && a.files[3].rejected);
-            assert_eq!(a.files[2].rejected, retry);
+            assert!(a.browse.files[1].rejected && a.browse.files[3].rejected);
+            assert_eq!(a.browse.files[2].rejected, retry);
             assert_eq!(a.review.index, usize::from(retry));
             if !retry {
                 assert!(a.status.contains(a.lang().failed_count()), "{}", a.status);
                 assert!(a.review.board.kept.is_empty());
-                a.files[2].path = original.clone();
+                a.browse.files[2].path = original.clone();
             }
         }
-        let changes: Vec<_> = a.files[1..4].iter().map(|p| p.path.clone()).collect();
+        let changes: Vec<_> = a.browse.files[1..4]
+            .iter()
+            .map(|p| p.path.clone())
+            .collect();
         a.apply_scan(scan(_tmp.path()).unwrap(), &changes);
         assert!(a.review.burst());
         assert_eq!(a.review.index, 1);

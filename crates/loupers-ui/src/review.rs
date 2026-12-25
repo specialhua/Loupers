@@ -36,14 +36,15 @@ impl Similarity {
         finish: impl FnOnce(Option<Graph>, usize) + Send + 'static,
     ) {
         let list: Vec<_> = app
+            .browse
             .files
             .iter()
-            .zip(&app.ids)
+            .zip(&app.browse.ids)
             .map(|(p, &id)| Input::new(id, p))
             .collect();
         let ctx = app.ctx.clone();
-        let q = app.pool.queue.clone();
-        let cache = app.ram.clone();
+        let q = app.decode.pool.queue.clone();
+        let cache = app.decode.ram.clone();
         let index = self.index.clone();
         self.worker.submit(move || {
             let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,7 +148,7 @@ impl App {
             return vec![];
         }
         if self.review.previewing() {
-            return self.selection.focus.into_iter().collect();
+            return self.browse.selection.focus.into_iter().collect();
         }
         if self.mode() == ViewMode::Review {
             return self
@@ -162,7 +163,7 @@ impl App {
         if self.mode() != ViewMode::PreviewCompare {
             return vec![];
         }
-        let mut ids: Vec<_> = self.selection.ids.iter().copied().collect();
+        let mut ids: Vec<_> = self.browse.selection.ids.iter().copied().collect();
         ids.sort_unstable();
         ids
     }
@@ -171,9 +172,9 @@ impl App {
         self.review.hover = None;
         self.review.cameras.clear();
         let ids = self.tiles();
-        self.selection.focus = ids.first().copied();
-        self.selection.ids = ids.into_iter().collect();
-        self.selection.anchor = self.selection.focus;
+        self.browse.selection.focus = ids.first().copied();
+        self.browse.selection.ids = ids.into_iter().collect();
+        self.browse.selection.anchor = self.browse.selection.focus;
         self.ctx.request_repaint()
     }
     pub fn group_step(&mut self, delta: isize) {
@@ -197,13 +198,14 @@ impl App {
             self.ctx
                 .send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.reorder();
-            self.scroll_to = Some(ScrollTo::Center);
+            self.browse.scroll_to = Some(ScrollTo::Center);
         } else {
             let ids: Vec<_> = self
+                .browse
                 .order
                 .iter()
                 .copied()
-                .filter(|i| self.selection.ids.contains(i))
+                .filter(|i| self.browse.selection.ids.contains(i))
                 .collect();
             if ids.is_empty() {
                 return;
@@ -225,7 +227,7 @@ impl App {
         self.close_quick_look();
         self.review.pct = pct;
         let was_open = self.review.burst();
-        let focus = self.selection.focus;
+        let focus = self.browse.selection.focus;
         self.review.groups = self.review.graph.as_ref().unwrap().groups(pct);
         if !was_open {
             self.review.board.screen = Screen::Overview;
@@ -263,7 +265,7 @@ impl App {
             ui.label(format!(
                 "{}/{}",
                 scan.done.load(Ordering::Relaxed),
-                self.files.len()
+                self.browse.files.len()
             ));
             if ui.button(self.lang().cancel()).clicked() {
                 self.review.scan = None;
@@ -277,7 +279,7 @@ impl App {
             return;
         }
         if ui
-            .add_enabled(!self.files.is_empty(), Button::new(l.find()))
+            .add_enabled(!self.browse.files.is_empty(), Button::new(l.find()))
             .clicked()
         {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -292,11 +294,13 @@ impl App {
                 }),
                 ..Default::default()
             };
-            self.similarity.run(self, 2, stop, done, move |graph, _| {
-                if let Some(g) = graph {
-                    let _ = tx.send(g);
-                }
-            });
+            self.tasks
+                .similarity
+                .run(self, 2, stop, done, move |graph, _| {
+                    if let Some(g) = graph {
+                        let _ = tx.send(g);
+                    }
+                });
             ui.memory_mut(|m| m.close_popup());
         }
         if self.review.graph.is_some() {
@@ -304,7 +308,10 @@ impl App {
             ui.horizontal(|ui| self.thresholds(ui));
         }
         if ui
-            .add_enabled(!self.selection.ids.is_empty(), Button::new(l.review()))
+            .add_enabled(
+                !self.browse.selection.ids.is_empty(),
+                Button::new(l.review()),
+            )
             .clicked()
         {
             ui.memory_mut(|m| m.close_popup());
@@ -326,7 +333,7 @@ impl App {
     pub fn overlay(&mut self, ctx: &Context) {
         let l = self.lang();
         TopBottomPanel::top("review").show(ctx, |ui| {
-            if self.sheet.active() {
+            if self.tasks.sheet.active() {
                 ui.disable();
             }
             ui.horizontal_wrapped(|ui| {
@@ -369,7 +376,7 @@ impl App {
             self.draw_overview(ctx);
         } else if self.review.open {
             TopBottomPanel::bottom("review-controls").show(ctx, |ui| {
-                if self.sheet.active() {
+                if self.tasks.sheet.active() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -408,7 +415,7 @@ impl App {
                 })
             });
             CentralPanel::default().show(ctx, |ui| {
-                if self.sheet.active() {
+                if self.tasks.sheet.active() {
                     ui.disable();
                 }
                 self.compare(ui)
@@ -421,7 +428,7 @@ impl App {
     }
     fn sync_control(&mut self, ui: &mut Ui) {
         if icon(ui, Icon::Sync, !self.review.independent, self.lang().sync()).clicked() {
-            let c = self.review.camera(self.selection.focus.unwrap_or(0));
+            let c = self.review.camera(self.browse.selection.focus.unwrap_or(0));
             self.review.independent ^= true;
             for i in self.tiles() {
                 self.review.set(i, c)
@@ -452,14 +459,14 @@ impl App {
         }
     }
     fn tile(&mut self, ui: &mut Ui, r: Rect, i: usize) {
-        let id = self.ids[i];
-        let p = &self.files[i];
+        let id = self.browse.ids[i];
+        let p = &self.browse.files[i];
         let resp = ui.interact(r, ui.id().with(("tile", id)), Sense::click_and_drag());
         if resp.hovered() {
             self.review.hover = Some(i)
         }
         if resp.clicked() || resp.dragged() {
-            self.selection.focus = Some(i)
+            self.browse.selection.focus = Some(i)
         }
         if resp.double_clicked() {
             self.review.zoom(i)
@@ -469,10 +476,11 @@ impl App {
         paint.rect_filled(r, 3., pal.canvas_bg);
         let frame = r.shrink2(vec2(3., 38.));
         let thumb = self
+            .decode
             .textures
             .get((id, PREVIEW))
-            .or_else(|| self.textures.get((id, THUMB)));
-        let full = self.textures.full(id);
+            .or_else(|| self.decode.textures.get((id, THUMB)));
+        let full = self.decode.textures.full(id);
         if let Some(sz) = full
             .map(|x| x.0)
             .or_else(|| thumb.as_ref().map(TextureHandle::size_vec2))
@@ -556,7 +564,7 @@ impl App {
                 views::COLORS[0],
             );
         }
-        if self.selection.focus == Some(i) {
+        if self.browse.selection.focus == Some(i) {
             paint.rect_stroke(r, 3., Stroke::new(2_f32, pal.accent), StrokeKind::Inside);
         }
     }
@@ -607,11 +615,11 @@ fn sync_and_cull_pages() {
     assert_eq!(app.tiles(), [4, 5]);
     app.review.hover = Some(5);
     app.act(Action::Rate(4));
-    assert_eq!(app.files[5].marks.rating, 4);
-    assert_eq!(app.files[4].marks.rating, 0);
+    assert_eq!(app.browse.files[5].marks.rating, 4);
+    assert_eq!(app.browse.files[4].marks.rating, 0);
     app.act(Action::Keep);
     app.act(Action::Keep);
-    for (i, p) in app.files.iter().enumerate() {
+    for (i, p) in app.browse.files.iter().enumerate() {
         assert_eq!(p.rejected, i != 4)
     }
     app.act(Action::EscapeReview);

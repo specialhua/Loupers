@@ -1,5 +1,7 @@
 use super::*;
-use archive::{Options, Pattern, PreviewProgress, Progress, RenameOutcome, RenameProgress, Row};
+use archive::{
+    CopyError, Options, Pattern, PreviewProgress, Progress, RenameOutcome, RenameProgress, Row,
+};
 use loupers_platform::exclusive;
 use std::sync::Mutex;
 
@@ -149,7 +151,7 @@ enum ActiveJob {
         progress: Arc<Mutex<Progress>>,
         total: usize,
         start: Instant,
-        worker: std::thread::JoinHandle<std::io::Result<Progress>>,
+        worker: std::thread::JoinHandle<Result<Progress, CopyError>>,
     },
     Xmp {
         stop: Arc<AtomicBool>,
@@ -320,6 +322,11 @@ fn options(ui: &mut Ui, opt: &mut Options, l: Lang) {
         ui.radio_value(&mut opt.dedupe, false, l.skip());
         ui.radio_value(&mut opt.dedupe, true, l.dedupe());
     });
+    ui.checkbox(&mut opt.verify, l.verify_copy())
+        .on_hover_text(l.verify_hint());
+    if opt.verify {
+        ui.small(l.verify_hint());
+    }
     pattern(ui, &mut opt.pattern, l)
 }
 impl App {
@@ -330,11 +337,11 @@ impl App {
         } else {
             [(true, l.rename()), (false, l.copy())]
         } {
-            let enabled = !self.sheet.has_job()
+            let enabled = !self.tasks.sheet.has_job()
                 && if rename {
-                    !self.read_only && !self.selection.ids.is_empty()
+                    !self.read_only && !self.browse.selection.ids.is_empty()
                 } else {
-                    !self.files.is_empty()
+                    !self.browse.files.is_empty()
                 };
             let response = if context {
                 ui.add_enabled(enabled, Button::new(name))
@@ -350,9 +357,13 @@ impl App {
                 .inner
             };
             if response.clicked() {
-                self.sheet.close_mode();
-                self.sheet.mode = Some(rename);
-                self.sheet.scope = if self.selection.ids.is_empty() { 2 } else { 0 };
+                self.tasks.sheet.close_mode();
+                self.tasks.sheet.mode = Some(rename);
+                self.tasks.sheet.scope = if self.browse.selection.ids.is_empty() {
+                    2
+                } else {
+                    0
+                };
                 if context {
                     ui.close_menu()
                 }
@@ -361,11 +372,11 @@ impl App {
     }
 
     pub(crate) fn start_batch_xmp(&mut self, items: Vec<XmpItem>, op: XmpOp) {
-        if self.read_only || self.sheet.has_job() || items.is_empty() {
+        if self.read_only || self.tasks.sheet.has_job() || items.is_empty() {
             return;
         }
         let folder = self.settings.last.clone();
-        let folder_gen = self.folder_gen;
+        let folder_gen = self.browse.folder_gen;
         let label_set = self.settings.label_set;
         let total = items.len();
         let stop = Arc::new(AtomicBool::new(false));
@@ -376,7 +387,7 @@ impl App {
         }));
         let update = progress.clone();
         let ctx = self.ctx.clone();
-        let xmp_seq = self.lib.xmp_seq();
+        let xmp_seq = self.browse.lib.xmp_seq();
         let worker = std::thread::spawn(move || {
             let mut applied = Vec::with_capacity(total);
             let mut succeeded = 0usize;
@@ -430,7 +441,7 @@ impl App {
                 applied,
             }
         });
-        self.sheet.job = Some(ActiveJob::Xmp {
+        self.tasks.sheet.job = Some(ActiveJob::Xmp {
             stop,
             progress,
             worker,
@@ -439,7 +450,7 @@ impl App {
     }
 
     fn start_copy(&mut self, files: Vec<Photo>) {
-        if self.sheet.has_job() || files.is_empty() {
+        if self.tasks.sheet.has_job() || files.is_empty() {
             return;
         }
         let opt = self.settings.copy.clone();
@@ -457,7 +468,7 @@ impl App {
             ready(&ctx);
             result
         });
-        self.sheet.job = Some(ActiveJob::Copy {
+        self.tasks.sheet.job = Some(ActiveJob::Copy {
             worker,
             total,
             progress,
@@ -472,10 +483,10 @@ impl App {
         pat: Pattern,
         mv: archive::Exclusive,
     ) {
-        if self.read_only || self.sheet.has_job() || files.is_empty() {
+        if self.read_only || self.tasks.sheet.has_job() || files.is_empty() {
             return;
         }
-        self.sheet.close_mode();
+        self.tasks.sheet.close_mode();
         let folder = self.settings.last.clone();
         let total = files.len();
         let stop = Arc::new(AtomicBool::new(false));
@@ -495,7 +506,7 @@ impl App {
             ready(&ctx);
             (outcome, scanned)
         });
-        self.sheet.job = Some(ActiveJob::Rename {
+        self.tasks.sheet.job = Some(ActiveJob::Rename {
             folder,
             stop,
             progress,
@@ -510,12 +521,13 @@ impl App {
 
     fn finish_xmp(&mut self, out: XmpOutcome) {
         let l = self.lang();
-        let current = out.folder == self.settings.last && out.folder_gen == self.folder_gen;
+        let current = out.folder == self.settings.last && out.folder_gen == self.browse.folder_gen;
         let complete = current && !out.cancelled && out.succeeded == out.total;
         if current {
             let mut fallback: Option<HashMap<PathBuf, usize>> = None;
             for entry in out.applied {
                 let idx = if self
+                    .browse
                     .files
                     .get(entry.index)
                     .is_some_and(|p| p.path == entry.path)
@@ -524,7 +536,8 @@ impl App {
                 } else {
                     fallback
                         .get_or_insert_with(|| {
-                            self.files
+                            self.browse
+                                .files
                                 .iter()
                                 .enumerate()
                                 .map(|(i, p)| (p.path.clone(), i))
@@ -533,9 +546,11 @@ impl App {
                         .get(&entry.path)
                         .copied()
                 };
-                self.photo_write_seq.insert(entry.path, entry.write_seq);
+                self.tasks
+                    .photo_write_seq
+                    .insert(entry.path, entry.write_seq);
                 if let Some(i) = idx {
-                    let p = &mut self.files[i];
+                    let p = &mut self.browse.files[i];
                     if !p.raw {
                         self.review.record_write(i);
                     }
@@ -598,13 +613,13 @@ impl App {
         let l = self.lang();
         if folder == self.settings.last {
             if let Some(next) = scanned {
-                self.browsing.cancel();
+                self.browse.loader.cancel();
                 self.apply_scan(next, &[]);
             } else {
                 self.reload(&[]);
             }
             if out.renamed > 0 || !out.rollback_errors.is_empty() {
-                self.lib.refresh(ctx, &self.settings.roots);
+                self.browse.lib.refresh(ctx, &self.settings.roots);
             }
         }
         self.status = if out.cancelled {
@@ -654,7 +669,7 @@ impl App {
             let result = batch.move_files(paths);
             ((!batch.is_empty()).then_some(batch), result)
         });
-        self.sheet.job = Some(ActiveJob::Trash {
+        self.tasks.sheet.job = Some(ActiveJob::Trash {
             undo,
             worker,
             stop: Arc::default(),
@@ -663,7 +678,7 @@ impl App {
     }
     pub fn poll_active_job(&mut self, ctx: &Context) -> bool {
         let l = self.lang();
-        let Some(job) = &self.sheet.job else {
+        let Some(job) = &self.tasks.sheet.job else {
             return false;
         };
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -671,12 +686,12 @@ impl App {
             job.stop().store(true, Ordering::Release);
         }
         if job.is_finished() {
-            match self.sheet.job.take().unwrap() {
+            match self.tasks.sheet.job.take().unwrap() {
                 ActiveJob::Trash { worker, undo, .. } => {
                     self.status = match worker.join() {
                         Ok((batch, result)) => {
                             if let Some(b) = batch {
-                                self.undo.push(b)
+                                self.tasks.undo.push(b)
                             }
                             match result {
                                 Ok(()) => if undo { l.restored() } else { l.trashed() }.into(),
@@ -687,17 +702,35 @@ impl App {
                     };
                     self.reload(&[]);
                 }
-                ActiveJob::Copy { worker, .. } => {
-                    self.status = match worker.join() {
-                        Ok(Ok(p)) => format!(
-                            "{} {}   {} {}   {}",
+                ActiveJob::Copy {
+                    worker, progress, ..
+                } => {
+                    let summary = |p: &Progress| {
+                        format!(
+                            "{} {}   {} {}",
                             l.copied(),
                             p.copied,
                             l.skipped(),
-                            p.skipped,
-                            if p.cancelled { l.cancelled() } else { "" }
-                        ),
-                        Ok(Err(e)) => format!("{} • {e}", l.failed()),
+                            p.skipped
+                        )
+                    };
+                    self.status = match worker.join() {
+                        Ok(Ok(p)) => summary(&p),
+                        Ok(Err(CopyError::Cancelled(p))) => {
+                            format!("{} • {}", l.cancelled(), summary(&p))
+                        }
+                        Ok(Err(e)) => {
+                            let reason = match e {
+                                CopyError::Mismatch(path) => {
+                                    format!("{} • {}", l.mismatch(), path.display())
+                                }
+                                CopyError::Unsupported(e) => {
+                                    format!("{} • {e}", l.copy_unsupported())
+                                }
+                                _ => format!("{} • {e}", l.failed()),
+                            };
+                            format!("{} • {reason}", summary(&progress.lock().unwrap()))
+                        }
                         Err(_) => l.failed().into(),
                     };
                 }
@@ -730,7 +763,7 @@ impl App {
                 ..
             } => {
                 let p = progress.lock().unwrap().clone();
-                ui.heading(l.copy());
+                ui.heading(if p.verifying { l.verifying() } else { l.copy() });
                 ui.label(if cancelling {
                     l.cancelling()
                 } else {
@@ -802,21 +835,24 @@ impl App {
     }
 
     fn poll_preflight(&mut self, ctx: &Context, selected: &[usize]) {
-        self.sheet.preflight.reap();
+        self.tasks.sheet.preflight.reap();
         if self
+            .tasks
             .sheet
             .preflight
             .running
             .as_ref()
             .is_some_and(|w| w.worker.is_finished())
         {
-            let w = self.sheet.preflight.running.take().unwrap();
-            if w.gen == self.sheet.preflight.gen {
+            let w = self.tasks.sheet.preflight.running.take().unwrap();
+            if w.gen == self.tasks.sheet.preflight.gen {
                 match w.worker.join() {
-                    Ok(Ok(Some(rows))) => self.sheet.preflight.result = Some(Ok(rows)),
+                    Ok(Ok(Some(rows))) => self.tasks.sheet.preflight.result = Some(Ok(rows)),
                     Ok(Ok(None)) => {}
-                    Ok(Err(e)) => self.sheet.preflight.result = Some(Err(e.to_string())),
-                    Err(_) => self.sheet.preflight.result = Some(Err(self.lang().failed().into())),
+                    Ok(Err(e)) => self.tasks.sheet.preflight.result = Some(Err(e.to_string())),
+                    Err(_) => {
+                        self.tasks.sheet.preflight.result = Some(Err(self.lang().failed().into()))
+                    }
                 }
                 ctx.request_repaint();
             } else {
@@ -825,16 +861,19 @@ impl App {
         }
         let key = PreflightKey {
             folder: self.settings.last.clone(),
-            folder_gen: self.folder_gen,
-            pattern: self.sheet.pattern.clone(),
+            folder_gen: self.browse.folder_gen,
+            pattern: self.tasks.sheet.pattern.clone(),
             indices: selected.to_vec(),
         };
-        if self.sheet.preflight.key.as_ref() != Some(&key) {
-            self.sheet.preflight.cancel();
-            self.sheet.preflight.key = Some(key);
-            let files: Vec<Photo> = selected.iter().map(|&i| self.files[i].clone()).collect();
-            let pat = self.sheet.pattern.clone();
-            let gen = self.sheet.preflight.gen;
+        if self.tasks.sheet.preflight.key.as_ref() != Some(&key) {
+            self.tasks.sheet.preflight.cancel();
+            self.tasks.sheet.preflight.key = Some(key);
+            let files: Vec<Photo> = selected
+                .iter()
+                .map(|&i| self.browse.files[i].clone())
+                .collect();
+            let pat = self.tasks.sheet.pattern.clone();
+            let gen = self.tasks.sheet.preflight.gen;
             let stop = Arc::new(AtomicBool::new(false));
             let cancel = stop.clone();
             let progress = Arc::new(Mutex::new(PreviewProgress {
@@ -850,7 +889,7 @@ impl App {
                 ready(&c);
                 res
             });
-            self.sheet.preflight.running = Some(PreflightWorker {
+            self.tasks.sheet.preflight.running = Some(PreflightWorker {
                 gen,
                 stop,
                 progress,
@@ -865,7 +904,7 @@ impl App {
         if self.poll_active_job(ctx) {
             return;
         }
-        let Some(rename) = self.sheet.mode else {
+        let Some(rename) = self.tasks.sheet.mode else {
             return;
         };
         let mut close = ctx.input(|i| i.key_pressed(eframe::egui::Key::Escape));
@@ -877,27 +916,29 @@ impl App {
                 .max_height(ctx.screen_rect().height() * 0.75)
                 .show(ui, |ui| {
                     if rename {
-                        pattern(ui, &mut self.sheet.pattern, l)
+                        pattern(ui, &mut self.tasks.sheet.pattern, l)
                     } else {
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.sheet.scope, 0, l.selected());
-                            ui.radio_value(&mut self.sheet.scope, 1, l.approved());
-                            ui.radio_value(&mut self.sheet.scope, 2, l.accepted());
+                            ui.radio_value(&mut self.tasks.sheet.scope, 0, l.selected());
+                            ui.radio_value(&mut self.tasks.sheet.scope, 1, l.approved());
+                            ui.radio_value(&mut self.tasks.sheet.scope, 2, l.accepted());
                         });
                         options(ui, &mut self.settings.copy, l);
                     }
-                    let indices: Vec<usize> = if rename || self.sheet.scope == 0 {
-                        self.order
+                    let indices: Vec<usize> = if rename || self.tasks.sheet.scope == 0 {
+                        self.browse
+                            .order
                             .iter()
                             .copied()
-                            .filter(|i| self.selection.ids.contains(i))
+                            .filter(|i| self.browse.selection.ids.contains(i))
                             .collect()
                     } else {
-                        self.files
+                        self.browse
+                            .files
                             .iter()
                             .enumerate()
                             .filter(|(_, p)| {
-                                if self.sheet.scope == 1 {
+                                if self.tasks.sheet.scope == 1 {
                                     color(&p.marks.label) == Some(2)
                                 } else {
                                     !p.rejected
@@ -914,8 +955,8 @@ impl App {
                         l.photos()
                     ));
                     let mut ok = !indices.is_empty();
-                    if self.lib.meta_busy.load(Ordering::Acquire) != 0 {
-                        self.sheet.preflight.cancel();
+                    if self.browse.lib.meta_busy.load(Ordering::Acquire) != 0 {
+                        self.tasks.sheet.preflight.cancel();
                         ui.label(l.busy());
                         ok = false
                     } else if rename {
@@ -923,9 +964,9 @@ impl App {
                         if !indices.is_empty() {
                             self.poll_preflight(ctx, &indices);
                         } else {
-                            self.sheet.preflight.cancel();
+                            self.tasks.sheet.preflight.cancel();
                         }
-                        if let Some(w) = &self.sheet.preflight.running {
+                        if let Some(w) = &self.tasks.sheet.preflight.running {
                             ok = false;
                             let p = w.progress.lock().unwrap().clone();
                             ui.label(format!(
@@ -939,7 +980,7 @@ impl App {
                                     .desired_width(360.),
                             );
                             ctx.request_repaint_after(std::time::Duration::from_millis(60));
-                        } else if let Some(res) = &self.sheet.preflight.result {
+                        } else if let Some(res) = &self.tasks.sheet.preflight.result {
                             match res {
                                 Ok(rows) => {
                                     let conflict = rows.iter().any(|r| r.conflict);
@@ -1003,7 +1044,7 @@ impl App {
                             ok = false;
                         }
                     } else if let Some(&first) = indices.first() {
-                        match self.settings.copy.plan(&self.files[first], 0) {
+                        match self.settings.copy.plan(&self.browse.files[first], 0) {
                             Ok(plan) => {
                                 if plan.is_empty() {
                                     ui.label(l.skip());
@@ -1034,19 +1075,22 @@ impl App {
                 });
         });
         if let Some((is_rename, indices)) = run_action {
-            let files: Vec<Photo> = indices.into_iter().map(|i| self.files[i].clone()).collect();
+            let files: Vec<Photo> = indices
+                .into_iter()
+                .map(|i| self.browse.files[i].clone())
+                .collect();
             if is_rename {
-                let pat = self.sheet.pattern.clone();
+                let pat = self.tasks.sheet.pattern.clone();
                 self.start_rename(files, pat);
             } else {
-                self.sheet.close_mode();
+                self.tasks.sheet.close_mode();
                 self.start_copy(files);
             }
             ctx.request_repaint();
             return;
         }
         if close {
-            self.sheet.close_mode();
+            self.tasks.sheet.close_mode();
             ctx.request_repaint()
         }
     }
@@ -1075,16 +1119,18 @@ fn preferences_and_dialogs() {
     app.ensure_fonts();
     app.settings.copy.primary = d.parent().unwrap().to_string_lossy().into_owned();
     app.settings.copy.dedupe = true;
+    app.settings.copy.verify = true;
     app.settings.label_set = LabelSet::Bridge;
     app.settings.persist_reject = true;
     app.select(0, Modifiers::NONE);
     for rename in [false, true] {
-        app.sheet.mode = Some(rename);
+        app.tasks.sheet.mode = Some(rename);
         let _ = ctx.run(Default::default(), |ctx| app.archive_sheet(ctx));
     }
     let s: Settings = serde_json::from_slice(&serde_json::to_vec(&app.settings).unwrap()).unwrap();
     assert!(
         s.copy.dedupe
+            && s.copy.verify
             && s.persist_reject
             && s.label_set == LabelSet::Bridge
             && s.language == LangSetting::ZhHans
@@ -1131,7 +1177,7 @@ mod m31_tests {
 
     fn drain_job(ctx: &Context, app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while app.sheet.has_job() {
+        while app.tasks.sheet.has_job() {
             assert!(Instant::now() < deadline, "background job timed out");
             let _ = run_frame(ctx, app, Default::default());
             std::thread::sleep(Duration::from_millis(2));
@@ -1146,10 +1192,10 @@ mod m31_tests {
             fs::write(tmp.path().join(format!("{i:02}.dng")), &dng).unwrap();
         }
         let (ctx, mut app) = make_app(tmp.path(), false);
-        assert!(app.lib.watcher.is_some());
+        assert!(app.browse.lib.watcher.is_some());
         // Wait for initial metadata scan to finish.
         let wait = Instant::now() + Duration::from_secs(5);
-        while app.lib.meta_busy.load(Ordering::Acquire) != 0 && Instant::now() < wait {
+        while app.browse.lib.meta_busy.load(Ordering::Acquire) != 0 && Instant::now() < wait {
             let _ = run_frame(&ctx, &mut app, Default::default());
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1158,12 +1204,12 @@ mod m31_tests {
         // Batch-rate all 10 DNGs to 5 stars.
         app.act(actions::Action::SelectAll);
         app.act(actions::Action::Rate(5));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         drain_job(&ctx, &mut app);
-        assert!(app.files.iter().all(|p| p.marks.rating == 5));
+        assert!(app.browse.files.iter().all(|p| p.marks.rating == 5));
 
         // Immediately edit the first DNG's XMP externally to 2 stars.
-        let first = app.files[0].path.clone();
+        let first = app.browse.files[0].path.clone();
         xmp::write(
             &first,
             &Marks {
@@ -1176,15 +1222,15 @@ mod m31_tests {
 
         // Real watcher must reliably re-read and update UI to 2 stars within 4 seconds.
         let deadline = Instant::now() + Duration::from_secs(4);
-        while app.files[0].marks.rating != 2 && Instant::now() < deadline {
+        while app.browse.files[0].marks.rating != 2 && Instant::now() < deadline {
             let _ = run_frame(&ctx, &mut app, Default::default());
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(
-            app.files[0].marks.rating, 2,
+            app.browse.files[0].marks.rating, 2,
             "external XMP update to 2 stars was not reflected in UI"
         );
-        assert!(app.files[1..].iter().all(|p| p.marks.rating == 5));
+        assert!(app.browse.files[1..].iter().all(|p| p.marks.rating == 5));
     }
 
     #[test]
@@ -1207,14 +1253,14 @@ mod m31_tests {
 
         let (ctx, mut app) = make_app(tmp.path(), false);
         // Select ONLY 00..09 and immediately start batch rating to 5 stars while initial metadata is running.
-        app.selection.ids = (0..10).collect();
-        app.selection.focus = Some(0);
+        app.browse.selection.ids = (0..10).collect();
+        app.browse.selection.focus = Some(0);
         app.act(actions::Action::Rate(5));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
 
         // While batch is active:
         // 1. External tool updates unselected photo #12 XMP to 3 stars.
-        let p12 = app.files[12].path.clone();
+        let p12 = app.browse.files[12].path.clone();
         xmp::write(
             &p12,
             &Marks {
@@ -1234,14 +1280,16 @@ mod m31_tests {
         // Finish batch job and flush coalesced watcher + metadata messages.
         drain_job(&ctx, &mut app);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (app.files.len() != 21
+        while (app.browse.files.len() != 21
             || app
+                .browse
                 .files
                 .iter()
                 .find(|p| p.path == p12)
                 .map(|p| p.marks.rating)
                 != Some(3)
             || app
+                .browse
                 .files
                 .iter()
                 .find(|p| p.name() == "15.dng")
@@ -1253,10 +1301,11 @@ mod m31_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        assert_eq!(app.files.len(), 21, "external new file was dropped");
-        assert!(app.files.iter().any(|p| p.path == ext_new));
+        assert_eq!(app.browse.files.len(), 21, "external new file was dropped");
+        assert!(app.browse.files.iter().any(|p| p.path == ext_new));
         assert_eq!(
-            app.files
+            app.browse
+                .files
                 .iter()
                 .find(|p| p.path == p12)
                 .unwrap()
@@ -1266,7 +1315,8 @@ mod m31_tests {
             "external edit to unselected photo during batch was dropped"
         );
         assert_eq!(
-            app.files
+            app.browse
+                .files
                 .iter()
                 .find(|p| p.name() == "15.dng")
                 .unwrap()
@@ -1278,7 +1328,8 @@ mod m31_tests {
         for i in 0..10 {
             let name = format!("{i:02}.dng");
             assert_eq!(
-                app.files
+                app.browse
+                    .files
                     .iter()
                     .find(|p| p.name() == name)
                     .unwrap()
@@ -1301,21 +1352,21 @@ mod m31_tests {
         // Single-photo shortcut remains synchronous and lossless.
         app.select(0, Modifiers::NONE);
         app.act(actions::Action::Rate(5));
-        assert!(!app.sheet.has_job());
-        assert_eq!(app.files[0].marks.rating, 5);
-        assert_eq!(fs::read(&app.files[0].path).unwrap(), raw_bytes);
+        assert!(!app.tasks.sheet.has_job());
+        assert_eq!(app.browse.files[0].marks.rating, 5);
+        assert_eq!(fs::read(&app.browse.files[0].path).unwrap(), raw_bytes);
 
         // Batch label + persisted reject on multiple photos runs in background.
         app.settings.language = LangSetting::En;
         app.settings.persist_reject = true;
         app.act(actions::Action::SelectAll);
         app.act(actions::Action::Label(Some(2)));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         drain_job(&ctx, &mut app);
         assert!(app.status.contains("Saved 80"), "status: {}", app.status);
-        assert_eq!(app.files[79].marks.label, "Green");
+        assert_eq!(app.browse.files[79].marks.label, "Green");
         assert_eq!(
-            xmp::read(&app.files[79].path, &Host).unwrap().label,
+            xmp::read(&app.browse.files[79].path, &Host).unwrap().label,
             "Green"
         );
 
@@ -1323,27 +1374,28 @@ mod m31_tests {
         app.settings.language = LangSetting::ZhHans;
         app.act(actions::Action::SelectAll);
         app.act(actions::Action::Reject);
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         // Wait briefly for at least one photo to complete, then cancel.
         let wait = Instant::now() + Duration::from_secs(5);
         loop {
-            let done = match &app.sheet.job {
+            let done = match &app.tasks.sheet.job {
                 Some(ActiveJob::Xmp { progress, .. }) => progress.lock().unwrap().done,
                 _ => 0,
             };
-            if done >= 1 || !app.sheet.has_job() || Instant::now() >= wait {
-                app.sheet.request_cancel();
+            if done >= 1 || !app.tasks.sheet.has_job() || Instant::now() >= wait {
+                app.tasks.sheet.request_cancel();
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
         drain_job(&ctx, &mut app);
         let rejected_on_disk = app
+            .browse
             .files
             .iter()
             .filter(|p| xmp::read(&p.path, &Host).unwrap().rating == -1)
             .count();
-        let rejected_in_mem = app.files.iter().filter(|p| p.rejected).count();
+        let rejected_in_mem = app.browse.files.iter().filter(|p| p.rejected).count();
         assert_eq!(rejected_on_disk, rejected_in_mem);
         assert!(rejected_on_disk >= 1);
         assert!(
@@ -1352,7 +1404,7 @@ mod m31_tests {
             app.status
         );
         // RAW source bytes remain untouched.
-        for p in &app.files {
+        for p in &app.browse.files {
             assert_eq!(fs::read(&p.path).unwrap(), raw_bytes);
         }
     }
@@ -1368,11 +1420,14 @@ mod m31_tests {
         ro.settings.persist_reject = true;
         ro.act(actions::Action::SelectAll);
         ro.act(actions::Action::Rate(3));
-        assert!(!ro.sheet.has_job());
+        assert!(!ro.tasks.sheet.has_job());
         assert_eq!(ro.status, ro.lang().readonly());
         ro.act(actions::Action::Reject);
-        assert!(ro.files.iter().all(|p| p.rejected));
-        assert_eq!(xmp::read(&ro.files[0].path, &Host).unwrap().rating, 0);
+        assert!(ro.browse.files.iter().all(|p| p.rejected));
+        assert_eq!(
+            xmp::read(&ro.browse.files[0].path, &Host).unwrap().rating,
+            0
+        );
 
         // Partial failure (symlink sidecar on B.RAF) still saves A.RAF and reports failure.
         #[cfg(unix)]
@@ -1383,10 +1438,10 @@ mod m31_tests {
             app.settings.language = LangSetting::En;
             app.act(actions::Action::SelectAll);
             app.act(actions::Action::Rate(4));
-            assert!(app.sheet.has_job());
+            assert!(app.tasks.sheet.has_job());
             drain_job(&ctx, &mut app);
-            assert_eq!(app.files[0].marks.rating, 4);
-            assert_eq!(app.files[1].marks.rating, 0);
+            assert_eq!(app.browse.files[0].marks.rating, 4);
+            assert_eq!(app.browse.files[1].marks.rating, 0);
             assert!(
                 app.status.contains("Saved 1 / 2") && app.status.contains("Failed 1"),
                 "status: {}",
@@ -1405,8 +1460,8 @@ mod m31_tests {
         app.act(actions::Action::SelectAll);
 
         // Open Rename modal and verify background preflight finishes cleanly.
-        app.sheet.mode = Some(true);
-        app.sheet.pattern = Pattern {
+        app.tasks.sheet.mode = Some(true);
+        app.tasks.sheet.pattern = Pattern {
             prefix: "SHOT_".into(),
             original: false,
             date: false,
@@ -1415,16 +1470,16 @@ mod m31_tests {
             width: 3,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !app.sheet.preflight_ready() {
+        while !app.tasks.sheet.preflight_ready() {
             assert!(Instant::now() < deadline, "preflight timed out");
             let _ = run_frame(&ctx, &mut app, Default::default());
             std::thread::sleep(Duration::from_millis(2));
         }
         // Changing pattern cancels previous preflight and recomputes.
-        app.sheet.pattern.prefix = "NEXT_".into();
+        app.tasks.sheet.pattern.prefix = "NEXT_".into();
         let _ = run_frame(&ctx, &mut app, Default::default());
-        assert!(app.sheet.preflight_running() || app.sheet.preflight_ready());
-        while !app.sheet.preflight_ready() {
+        assert!(app.tasks.sheet.preflight_running() || app.tasks.sheet.preflight_ready());
+        while !app.tasks.sheet.preflight_ready() {
             assert!(Instant::now() < deadline, "re-preflight timed out");
             let _ = run_frame(&ctx, &mut app, Default::default());
             std::thread::sleep(Duration::from_millis(2));
@@ -1444,10 +1499,10 @@ mod m31_tests {
             exclusive(a, b)
         }
         app.settings.language = LangSetting::ZhHans;
-        let files = app.files.clone();
-        let pat = app.sheet.pattern.clone();
+        let files = app.browse.files.clone();
+        let pat = app.tasks.sheet.pattern.clone();
         app.start_rename_with(files, pat, fail_and_block_rollback);
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         drain_job(&ctx, &mut app);
         assert!(
             app.status.contains("回滚失败"),
@@ -1484,13 +1539,13 @@ mod m31_tests {
         fs::write(dir_b.join("other.RAF"), &raw_bytes).unwrap();
 
         let (ctx, mut app) = make_app(&dir_a, false);
-        app.lib.watcher = None;
+        app.browse.lib.watcher = None;
         app.settings.roots.push(dir_b.canonicalize().unwrap());
         let initial_reloads = app.reload_count;
 
         app.act(actions::Action::SelectAll);
         app.act(actions::Action::Rate(3));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
 
         // 1. Folder switch is blocked while job is active.
         app.folder(dir_b.canonicalize().unwrap());
@@ -1498,10 +1553,11 @@ mod m31_tests {
 
         // 2. Duplicate job request is ignored while job is active.
         app.act(actions::Action::Label(Some(1)));
-        assert!(app.sheet.is_xmp_running());
+        assert!(app.tasks.sheet.is_xmp_running());
 
         // 3. Repeated XMP watcher events during job are coalesced into pending_watch (0 reloads mid-job).
         let xmp_events: Vec<PathBuf> = app
+            .browse
             .files
             .iter()
             .map(|p| p.path.with_extension("xmp"))
@@ -1509,7 +1565,7 @@ mod m31_tests {
         app.handle_watch_changes(&ctx, xmp_events.clone());
         app.handle_watch_changes(&ctx, xmp_events.clone());
         assert_eq!(app.reload_count, initial_reloads);
-        assert_eq!(app.pending_watch.len(), 40);
+        assert_eq!(app.browse.pending_watch.len(), 40);
 
         // 4. Viewport close request while job is active sends CancelClose and signals stop.
         let mut input = RawInput::default();
@@ -1531,7 +1587,7 @@ mod m31_tests {
         // 5. After job ends, coalesced XMP-only flush uses fast background refresh_marks (0 full reloads).
         let _ = run_frame(&ctx, &mut app, Default::default());
         assert_eq!(app.reload_count, initial_reloads);
-        assert!(app.pending_watch.is_empty());
+        assert!(app.browse.pending_watch.is_empty());
         assert_eq!(app.xmp_refresh_count, 1);
 
         // 6. Genuine external file event still triggers reload.
@@ -1540,7 +1596,7 @@ mod m31_tests {
         app.handle_watch_changes(&ctx, vec![ext_file]);
         app.wait_folder();
         assert_eq!(app.reload_count, initial_reloads + 1);
-        assert_eq!(app.files.len(), 41);
+        assert_eq!(app.browse.files.len(), 41);
     }
 
     #[test]
@@ -1551,7 +1607,7 @@ mod m31_tests {
             fs::write(tmp.path().join(format!("{i:04}.RAF")), &raw_bytes).unwrap();
         }
         let (ctx, mut app) = make_app(tmp.path(), false);
-        assert_eq!(app.files.len(), 1000);
+        assert_eq!(app.browse.files.len(), 1000);
         // Warm up fonts/layout on one initial frame before measuring frame spikes.
         let _ = run_frame(
             &ctx,
@@ -1565,12 +1621,12 @@ mod m31_tests {
 
         // A. 1,000-photo batch XMP runs off UI thread with no finish-frame spike.
         app.act(actions::Action::Rate(5));
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         let mut total_frames = 0usize;
         let mut slow_frames = 0usize;
         let mut max_xmp_ms = 0f64;
         let deadline = Instant::now() + Duration::from_secs(60);
-        while app.sheet.has_job() {
+        while app.tasks.sheet.has_job() {
             assert!(Instant::now() < deadline, "1000-photo XMP timed out");
             let t0 = Instant::now();
             let _ = run_frame(
@@ -1594,19 +1650,25 @@ mod m31_tests {
             slow_frames == 0 && max_xmp_ms < 33.3,
             "1000-photo XMP frame spike: slow={slow_frames}/{total_frames}, max={max_xmp_ms:.2} ms"
         );
-        assert!(app.files.iter().all(|p| p.marks.rating == 5));
-        assert_eq!(xmp::read(&app.files[999].path, &Host).unwrap().rating, 5);
+        assert!(app.browse.files.iter().all(|p| p.marks.rating == 5));
+        assert_eq!(
+            xmp::read(&app.browse.files[999].path, &Host)
+                .unwrap()
+                .rating,
+            5
+        );
 
         // Drain any real pending watcher events queued during the batch before
         // measuring the synthetic pure-XMP coalesced flush.
-        if !app.pending_watch.is_empty() {
+        if !app.browse.pending_watch.is_empty() {
             app.handle_watch_changes(&ctx, Vec::new());
         }
-        assert!(app.pending_watch.is_empty());
+        assert!(app.browse.pending_watch.is_empty());
 
         // Coalesced 1,000-file XMP watcher flush stays O(N+M) without full reload or spike.
         let reloads_before = app.reload_count;
         let all_xmps: Vec<PathBuf> = app
+            .browse
             .files
             .iter()
             .map(|p| p.path.with_extension("xmp"))
@@ -1621,8 +1683,8 @@ mod m31_tests {
         );
 
         // B. 1,000-photo rename preflight runs off UI thread without stalling frames.
-        app.sheet.mode = Some(true);
-        app.sheet.pattern = Pattern {
+        app.tasks.sheet.mode = Some(true);
+        app.tasks.sheet.pattern = Pattern {
             prefix: "BATCH_".into(),
             original: false,
             date: false,
@@ -1633,7 +1695,7 @@ mod m31_tests {
         let mut pre_frames = 0usize;
         let mut pre_slow = 0usize;
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !app.sheet.preflight_ready() {
+        while !app.tasks.sheet.preflight_ready() {
             assert!(Instant::now() < deadline, "1000-photo preflight timed out");
             let t0 = Instant::now();
             let _ = run_frame(
@@ -1656,15 +1718,15 @@ mod m31_tests {
         );
 
         // C. 1,000-photo batch rename executes off UI thread with no finish-frame spike.
-        let files = app.files.clone();
-        let pat = app.sheet.pattern.clone();
+        let files = app.browse.files.clone();
+        let pat = app.tasks.sheet.pattern.clone();
         app.start_rename(files, pat);
-        assert!(app.sheet.has_job());
+        assert!(app.tasks.sheet.has_job());
         let mut ren_frames = 0usize;
         let mut ren_slow = 0usize;
         let mut max_ren_ms = 0f64;
         let deadline = Instant::now() + Duration::from_secs(60);
-        while app.sheet.has_job() {
+        while app.tasks.sheet.has_job() {
             assert!(Instant::now() < deadline, "1000-photo rename timed out");
             let t0 = Instant::now();
             let _ = run_frame(
@@ -1687,9 +1749,14 @@ mod m31_tests {
             ren_slow == 0 && max_ren_ms < 33.3,
             "1000-photo rename frame spike: slow={ren_slow}/{ren_frames}, max={max_ren_ms:.2} ms"
         );
-        assert_eq!(app.files.len(), 1000);
-        assert_eq!(app.files[0].name(), "BATCH_0001.RAF");
-        assert_eq!(app.files[999].name(), "BATCH_1000.RAF");
-        assert_eq!(xmp::read(&app.files[999].path, &Host).unwrap().rating, 5);
+        assert_eq!(app.browse.files.len(), 1000);
+        assert_eq!(app.browse.files[0].name(), "BATCH_0001.RAF");
+        assert_eq!(app.browse.files[999].name(), "BATCH_1000.RAF");
+        assert_eq!(
+            xmp::read(&app.browse.files[999].path, &Host)
+                .unwrap()
+                .rating,
+            5
+        );
     }
 }

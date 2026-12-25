@@ -31,34 +31,34 @@ impl Drop for Browsing {
 }
 impl App {
     pub(super) fn add_root(&mut self, ctx: &Context, path: PathBuf) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        self.browsing.root = Some(rx);
+        self.browse.loader.root = Some(rx);
         let ctx = ctx.clone();
-        self.browsing.root_worker.submit(move || {
+        self.browse.loader.root_worker.submit(move || {
             let _ = tx.send(path.canonicalize().ok().filter(|p| p.is_dir()));
             ready(&ctx)
         })
     }
     pub(super) fn poll_root(&mut self, ctx: &Context) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
-        let Some(rx) = &self.browsing.root else {
+        let Some(rx) = &self.browse.loader.root else {
             return;
         };
         let path = match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return,
             r => r.ok().flatten(),
         };
-        self.browsing.root = None;
+        self.browse.loader.root = None;
         self.accept_root(ctx, path);
     }
     pub(super) fn reload(&mut self, changes: &[PathBuf]) {
         let root = self.settings.last.clone();
-        let b = &mut self.browsing;
+        let b = &mut self.browse.loader;
         b.changes.extend(changes.iter().cloned());
         let gen = b.generation.clone();
         let n = gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -78,25 +78,25 @@ impl App {
         });
     }
     pub(super) fn poll_folder(&mut self) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
-        let Some(rx) = &self.browsing.result else {
+        let Some(rx) = &self.browse.loader.result else {
             return;
         };
         let (canonical, result) = match rx.try_recv() {
             Ok(data) => data,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(_) => {
-                self.browsing.cancel();
+                self.browse.loader.cancel();
                 self.status = self.lang().failed().into();
                 return;
             }
         };
-        self.browsing.result = None;
-        self.canonical_last = canonical;
-        let changes: Vec<_> = self.browsing.changes.drain().collect();
-        let initial = std::mem::take(&mut self.browsing.initial);
+        self.browse.loader.result = None;
+        self.browse.canonical_last = canonical;
+        let changes: Vec<_> = self.browse.loader.changes.drain().collect();
+        let initial = std::mem::take(&mut self.browse.loader.initial);
         let files = match result {
             Ok(files) => files,
             Err(e) => {
@@ -105,9 +105,9 @@ impl App {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) {
                     let root = &self.settings.last;
-                    if let Some(state) = self.lib.root_states.get_mut(root) {
+                    if let Some(state) = self.browse.lib.root_states.get_mut(root) {
                         state.online = Some(false);
-                        if let Some(w) = &mut self.lib.watcher {
+                        if let Some(w) = &mut self.browse.lib.watcher {
                             w.remove(root)
                         }
                     }
@@ -119,24 +119,25 @@ impl App {
             }
         };
         self.apply_scan(files, &changes);
-        if let Some(p) = self.browsing.focus.take() {
+        if let Some(p) = self.browse.loader.focus.take() {
             if let Some(i) = self
+                .browse
                 .files
                 .iter()
                 .position(|f| f.path == p || f.companions.contains(&p))
             {
                 self.select(i, Modifiers::NONE);
-                self.scroll_to = Some(ScrollTo::Center);
+                self.browse.scroll_to = Some(ScrollTo::Center);
             } else {
                 self.status = self.lang().missing().into();
             }
         } else if initial && self.bench.is_none() {
-            if let Some(&first) = self.order.first() {
+            if let Some(&first) = self.browse.order.first() {
                 self.select(first, Modifiers::NONE);
-                self.scroll_to = Some(ScrollTo::Center);
+                self.browse.scroll_to = Some(ScrollTo::Center);
             }
         }
-        if let Some(out) = self.browsing.zoom.take() {
+        if let Some(out) = self.browse.loader.zoom.take() {
             self.zoom_run = Some(zoom::ZoomRun::new(self, out))
         }
         self.ctx.request_repaint();
@@ -144,7 +145,7 @@ impl App {
     #[cfg(test)]
     pub(super) fn wait_folder(&mut self) {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while self.browsing.busy() {
+        while self.browse.loader.busy() {
             assert!(Instant::now() < deadline, "folder did not load");
             self.poll_folder();
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -171,7 +172,7 @@ fn blocked_scan_keeps_only_the_latest_folder() {
     );
     let (started, wait) = mpsc::sync_channel(1);
     let (release, blocked) = mpsc::sync_channel(1);
-    app.browsing.worker.submit(move || {
+    app.browse.loader.worker.submit(move || {
         started.send(()).unwrap();
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
     });
@@ -181,14 +182,14 @@ fn blocked_scan_keeps_only_the_latest_folder() {
         app.folder(root.path().to_owned());
     }
     app.folder(latest.clone());
-    assert!(app.files.is_empty() && app.order.is_empty());
+    assert!(app.browse.files.is_empty() && app.browse.order.is_empty());
     release.send(()).unwrap();
     app.wait_folder();
     assert_eq!(app.reload_count, before + 1);
-    assert_eq!(app.files[0].path, latest.join("照片.JPG"));
-    assert_eq!(app.selection.focus, Some(0));
-    let old = app.ids[0];
+    assert_eq!(app.browse.files[0].path, latest.join("照片.JPG"));
+    assert_eq!(app.browse.selection.focus, Some(0));
+    let old = app.browse.ids[0];
     app.reload(&[latest.join("照片.JPG")]);
     app.wait_folder();
-    assert_ne!(app.ids[0], old);
+    assert_ne!(app.browse.ids[0], old);
 }

@@ -265,16 +265,45 @@ pub fn read_embedded(p: &Path, host: &dyn Embedded) -> Result<Marks> {
         _ => Ok(Marks::default()),
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum WriteMode {
+    Raw,
+    Jpeg,
+    Png,
+    Native,
+}
+
+fn write_plan(
+    p: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> io::Result<(WriteMode, std::path::PathBuf, std::path::PathBuf)> {
+    let [adobe, filename] = sidecars(p);
+    let mode = match ext(p).as_str() {
+        e if RAW.contains(&e) => return Ok((WriteMode::Raw, adobe, filename)),
+        "jpg" | "jpeg" => WriteMode::Jpeg,
+        "png" => WriteMode::Png,
+        "tiff" | "tif" | "heic" | "heif" | "hif" | "psd" => WriteMode::Native,
+        e => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Lossless write unavailable for {e}"),
+            ))
+        }
+    };
+    Ok((
+        mode,
+        p.to_owned(),
+        preferred_sidecar([adobe, filename], exists),
+    ))
+}
+
 pub fn write(p: &Path, m: &Marks, host: &dyn Embedded) -> Result<()> {
     editable(p)?;
     if !p.is_file() {
         return Err("Source missing".into());
     }
-    let e = ext(p);
-    let raw = RAW.contains(&e.as_str());
-    let [adobe, dark] = sidecars(p);
-    let side = if raw { dark } else { sidecar(p) };
-    let target = if raw { adobe } else { p.to_owned() };
+    let (mode, target, side) = write_plan(p, Path::exists).map_err(err)?;
+    let raw = mode == WriteMode::Raw;
     editable(&target)?;
     let previous = match fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_file() => Some(meta),
@@ -321,19 +350,17 @@ pub fn write(p: &Path, m: &Marks, host: &dyn Embedded) -> Result<()> {
             return Err("Sidecar verification failed".into());
         }
     } else {
-        match e.as_str() {
-            "jpg" | "jpeg" | "png" => tmp
+        match mode {
+            WriteMode::Jpeg | WriteMode::Png => tmp
                 .write_all(&update_image(
                     fs::read(p).map_err(err)?,
-                    e == "png",
+                    mode == WriteMode::Png,
                     m,
                     &date,
                 )?)
                 .map_err(err)?,
-            "tiff" | "tif" | "heic" | "heif" | "hif" | "psd" => {
-                host.copy_native(p, tmp.path(), m, &date)?
-            }
-            _ => return Err(format!("Lossless write unavailable for {e}")),
+            WriteMode::Native => host.copy_native(p, tmp.path(), m, &date)?,
+            WriteMode::Raw => unreachable!(),
         }
         if read_embedded(tmp.path(), host)? != *m {
             return Err("Embedded XMP verification failed".into());
@@ -385,4 +412,28 @@ fn private_tags() {
     .unwrap();
     assert!(out.contains(r#"crs:Key="yes""#) && out.contains("<crs:Thing>untouched</crs:Thing>"));
     assert_eq!(parse(&out).unwrap().rating, 5)
+}
+
+#[test]
+fn write_targets_without_disk() {
+    for exists in [true, false] {
+        assert_eq!(
+            write_plan(Path::new("A.RAF"), |p| exists || p != Path::new("A.xmp")).unwrap(),
+            (WriteMode::Raw, "A.xmp".into(), "A.RAF.xmp".into())
+        );
+        assert_eq!(
+            write_plan(Path::new("A.jpg"), |p| exists || p != Path::new("A.xmp")).unwrap(),
+            (
+                WriteMode::Jpeg,
+                "A.jpg".into(),
+                if exists { "A.xmp" } else { "A.jpg.xmp" }.into()
+            )
+        );
+    }
+    assert_eq!(
+        write_plan(Path::new("A.webp"), |_| false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
 }

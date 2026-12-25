@@ -46,8 +46,8 @@ fn check(root: &Path) {
             stop.store(true, Ordering::Release)
         }
     })
-    .unwrap();
-    assert!(p.cancelled);
+    .unwrap_err();
+    assert!(matches!(p, CopyError::Cancelled(_)));
     stop.store(false, Ordering::Release);
     for d in [&primary, &backup] {
         assert_eq!(
@@ -283,4 +283,72 @@ fn rename_cancellable_rolls_back_reverse_and_reports_rollback_failure() {
         fs::read_to_string(dir.join("NEW_002.RAF")).unwrap(),
         "raw-1"
     );
+}
+
+#[test]
+fn verify_both_destinations_before_publishing_any_bundle_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [src, primary, backup] = ["src", "primary", "backup"].map(|name| root.join(name));
+    for dir in [&src, &primary, &backup] {
+        fs::create_dir(dir).unwrap();
+    }
+    let raw = vec![7u8; (1 << 20) + 3];
+    fs::write(src.join("A.RAF"), &raw).unwrap();
+    fs::write(src.join("A.JPG"), b"jpeg").unwrap();
+    fs::write(src.join("A.xmp"), b"sidecar").unwrap();
+    let files = scan(&src).unwrap();
+    let options = Options {
+        primary: primary.display().to_string(),
+        backup: backup.display().to_string(),
+        verify: true,
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let clean = || {
+        for dir in [&primary, &backup] {
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+        assert_eq!(fs::read(src.join("A.RAF")).unwrap(), raw);
+    };
+    for dir in [&primary, &backup] {
+        let mut changed = false;
+        let err = copy(&files, &options, &stop, exclusive, |p| {
+            if !changed && p.bytes == raw.len() as u64 {
+                let staged = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+                assert!(staged.to_string_lossy().ends_with(".loupers-copy.tmp"));
+                let mut bytes = fs::read(&staged).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(staged, bytes).unwrap();
+                changed = true;
+            }
+        })
+        .unwrap_err();
+        assert!(changed);
+        assert!(matches!(err,CopyError::Mismatch(path) if path == dir.join("A.RAF")));
+        clean();
+    }
+    let err = copy(&files, &options, &stop, exclusive, |p| {
+        if p.verifying && p.verified_bytes > raw.len() as u64 {
+            stop.store(true, Ordering::Release);
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, CopyError::Cancelled(p) if p.copied == 0 && p.verified_bytes == raw.len() as u64 + (1<<20))
+    );
+    clean();
+    stop.store(false, Ordering::Release);
+    let done = copy(&files, &options, &stop, exclusive, |_| {}).unwrap();
+    assert_eq!(done.bytes, raw.len() as u64 + 11);
+    assert_eq!(done.verified_bytes, 2 * done.bytes);
+    assert_eq!(done.copied, 1);
+    for dir in [&primary, &backup] {
+        for file in files[0].bundle() {
+            assert_eq!(
+                fs::read(dir.join(file.file_name().unwrap())).unwrap(),
+                fs::read(file).unwrap()
+            );
+        }
+    }
 }

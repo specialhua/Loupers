@@ -73,7 +73,10 @@ fn binding(k: KeyCode, m: Modifiers, cols: usize) -> Option<Action> {
 use eframe::egui::Key as KeyCode;
 impl App {
     pub fn shortcuts(&mut self, ctx: &Context) {
-        if self.sheet.active() || ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
+        if self.tasks.sheet.active()
+            || ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.any_popup_open())
+        {
             return;
         }
         let cols = if self.review.burst() {
@@ -111,13 +114,15 @@ impl App {
     }
     pub fn select(&mut self, i: usize, m: Modifiers) {
         self.review.hover = None;
-        self.selection.click(&self.order, i, m.command, m.shift);
+        self.browse
+            .selection
+            .click(&self.browse.order, i, m.command, m.shift);
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
         self.ctx.request_repaint()
     }
     pub fn act(&mut self, action: Action) {
-        if self.sheet.has_job() {
+        if self.tasks.sheet.has_job() {
             return;
         }
         if let Some(photo) = self.quick.photo {
@@ -168,7 +173,7 @@ impl App {
                 return self.group_step(if action == Prev { -1 } else { 1 })
             }
             Keep if self.review.open => {
-                let focus = self.selection.focus;
+                let focus = self.browse.selection.focus;
                 if !focus.is_some_and(|i| self.review.group().contains(&i)) {
                     return;
                 }
@@ -177,11 +182,11 @@ impl App {
                     .group()
                     .iter()
                     .copied()
-                    .filter(|&i| self.files[i].rejected == (Some(i) == focus))
+                    .filter(|&i| self.browse.files[i].rejected == (Some(i) == focus))
                     .collect();
                 self.review.begin_keep(focus);
                 self.apply_action(Reject, targets);
-                if !self.sheet.has_job() {
+                if !self.tasks.sheet.has_job() {
                     self.finish_keep(true);
                 }
                 return;
@@ -193,17 +198,23 @@ impl App {
             return;
         }
         let hover = self.review.hover.filter(|i| self.tiles().contains(i));
-        let tile = hover.or_else(|| self.review.open.then_some(self.selection.focus).flatten());
+        let tile = hover.or_else(|| {
+            self.review
+                .open
+                .then_some(self.browse.selection.focus)
+                .flatten()
+        });
         if action == Zoom && !self.tiles().is_empty() {
-            if let Some(i) = tile.or(self.selection.focus) {
+            if let Some(i) = tile.or(self.browse.selection.focus) {
                 self.review.zoom(i)
             }
             return;
         }
         let targets: Vec<usize> = self
+            .browse
             .order
             .iter()
-            .filter(|i| self.selection.ids.contains(i))
+            .filter(|i| self.browse.selection.ids.contains(i))
             .copied()
             .collect();
         let targets = if matches!(action, Rate(_) | Label(_) | Reject) {
@@ -226,42 +237,46 @@ impl App {
         match action {
             Keep | Prev | Next | Review | EscapeReview | QuickLook => unreachable!(),
             Move(delta) => {
-                if self.order.is_empty() {
+                if self.browse.order.is_empty() {
                     return;
                 }
                 let pos = self
+                    .browse
                     .selection
                     .focus
-                    .and_then(|id| self.order.iter().position(|&x| x == id))
-                    .map(|p| p.saturating_add_signed(delta).min(self.order.len() - 1))
+                    .and_then(|id| self.browse.order.iter().position(|&x| x == id))
+                    .map(|p| {
+                        p.saturating_add_signed(delta)
+                            .min(self.browse.order.len() - 1)
+                    })
                     .unwrap_or(0);
-                self.select(self.order[pos], Modifiers::NONE);
-                self.scroll_to = Some(ScrollTo::Reveal)
+                self.select(self.browse.order[pos], Modifiers::NONE);
+                self.browse.scroll_to = Some(ScrollTo::Reveal)
             }
-            SelectAll => self.selection.all(&self.order),
+            SelectAll => self.browse.selection.all(&self.browse.order),
             Sidebar => self.sidebar = !self.sidebar,
             Grid => {
                 self.close_quick_look();
                 self.settings.compact = !self.settings.compact;
                 self.review.hover = None;
                 if self.mode() == ViewMode::Grid {
-                    self.textures.release_full(&[]);
-                    self.debounce.retain(&[]);
+                    self.decode.textures.release_full(&[]);
+                    self.decode.debounce.retain(&[]);
                 }
                 self.ctx.request_repaint();
-                self.scroll_to = Some(ScrollTo::Center);
+                self.browse.scroll_to = Some(ScrollTo::Center);
                 self.save()
             }
             Zoom => {
                 self.zoom = if self.zoom == 1. { 0. } else { 1. };
                 self.pan = Vec2::ZERO
             }
-            FilterRejected => self.filter.rejected ^= true,
-            FilterRating(i) => self.filter.ratings[i] ^= true,
-            FilterColor(i) => self.filter.labels[i] ^= true,
+            FilterRejected => self.browse.filter.rejected ^= true,
+            FilterRating(i) => self.browse.filter.ratings[i] ^= true,
+            FilterColor(i) => self.browse.filter.labels[i] ^= true,
             Reject if !self.settings.persist_reject || self.read_only => {
                 for i in targets {
-                    self.files[i].rejected ^= true
+                    self.browse.files[i].rejected ^= true
                 }
             }
             Rate(_) | Label(_) | Reject => {
@@ -270,8 +285,8 @@ impl App {
                 }
                 let lang = self.lang();
                 let clear = targets.iter().all(|&i| match action {
-                    Rate(r) => self.files[i].marks.rating == r,
-                    Label(n) => color(&self.files[i].marks.label) == n,
+                    Rate(r) => self.browse.files[i].marks.rating == r,
+                    Label(n) => color(&self.browse.files[i].marks.label) == n,
                     _ => false,
                 });
                 let op = match action {
@@ -288,18 +303,18 @@ impl App {
                     .iter()
                     .map(|&i| sheet::XmpItem {
                         index: i,
-                        path: self.files[i].path.clone(),
-                        rejected: self.files[i].rejected,
-                        prev_rating: self.files[i].marks.rating,
+                        path: self.browse.files[i].path.clone(),
+                        rejected: self.browse.files[i].rejected,
+                        prev_rating: self.browse.files[i].marks.rating,
                     })
                     .collect();
                 if items.len() == 1 && !self.review.keeping() {
                     let i = targets[0];
                     match sheet::write_photo_xmp(&items[0], &op, self.settings.label_set) {
                         Ok(entry) => {
-                            let seq = self.lib.next_xmp_seq();
-                            self.photo_write_seq.insert(entry.path, seq);
-                            let p = &mut self.files[i];
+                            let seq = self.browse.lib.next_xmp_seq();
+                            self.tasks.photo_write_seq.insert(entry.path, seq);
+                            let p = &mut self.browse.files[i];
                             if !p.raw {
                                 self.review.record_write(i);
                             }
@@ -313,8 +328,11 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            self.status =
-                                format!("{} • {} • {e}", lang.failed(), self.files[i].name());
+                            self.status = format!(
+                                "{} • {} • {e}",
+                                lang.failed(),
+                                self.browse.files[i].name()
+                            );
                         }
                     }
                 } else {
@@ -325,7 +343,7 @@ impl App {
             Open => {
                 let paths = targets
                     .iter()
-                    .map(|&i| self.files[i].path.clone())
+                    .map(|&i| self.browse.files[i].path.clone())
                     .collect::<Vec<_>>();
                 if let Err(e) = loupers_platform::open(&paths, self.settings.editor.as_deref()) {
                     self.status = e
@@ -334,6 +352,7 @@ impl App {
             Trash | TrashRejected => {
                 if action == TrashRejected {
                     targets = self
+                        .browse
                         .files
                         .iter()
                         .enumerate()
@@ -343,17 +362,20 @@ impl App {
                 if targets.is_empty() {
                     return;
                 }
-                let files = targets.into_iter().map(|i| self.files[i].clone()).collect();
+                let files = targets
+                    .into_iter()
+                    .map(|i| self.browse.files[i].clone())
+                    .collect();
                 self.start_trash(files, None);
             }
             Undo => {
-                if let Some(batch) = self.undo.pop() {
+                if let Some(batch) = self.tasks.undo.pop() {
                     self.start_trash(vec![], Some(batch))
                 }
             }
         }
         if matches!(action, FilterRejected | FilterRating(_) | FilterColor(_)) {
-            self.scroll_to = Some(ScrollTo::Center);
+            self.browse.scroll_to = Some(ScrollTo::Center);
         }
         self.reorder();
         self.ctx.request_repaint()

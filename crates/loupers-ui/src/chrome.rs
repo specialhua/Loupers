@@ -12,7 +12,7 @@ impl App {
         let mut dirty = false;
         dirty |= ui
             .add(
-                TextEdit::singleline(&mut self.filter.text)
+                TextEdit::singleline(&mut self.browse.filter.text)
                     .desired_width(118.)
                     .hint_text(l.filename()),
             )
@@ -21,29 +21,31 @@ impl App {
         for n in 0..5 {
             dirty |= ui
                 .checkbox(
-                    &mut self.filter.ratings[n],
+                    &mut self.browse.filter.ratings[n],
                     format!("{} {}", n + 1, l.star()),
                 )
                 .changed()
         }
         ui.separator();
         for (n, label) in l.colors().iter().enumerate() {
-            dirty |= ui.checkbox(&mut self.filter.labels[n], *label).changed()
+            dirty |= ui
+                .checkbox(&mut self.browse.filter.labels[n], *label)
+                .changed()
         }
         dirty |= ui
-            .checkbox(&mut self.filter.rejected, l.rejected())
+            .checkbox(&mut self.browse.filter.rejected, l.rejected())
             .changed();
         if ui.button(l.clear()).clicked() {
-            self.filter.text.clear();
-            self.filter.ratings = [false; 5];
-            self.filter.labels = [false; 5];
-            self.filter.rejected = false;
+            self.browse.filter.text.clear();
+            self.browse.filter.ratings = [false; 5];
+            self.browse.filter.labels = [false; 5];
+            self.browse.filter.rejected = false;
             dirty = true
         }
 
         if dirty {
             self.reorder();
-            self.scroll_to = Some(ScrollTo::Center);
+            self.browse.scroll_to = Some(ScrollTo::Center);
         }
     }
     fn sort_menu(&mut self, ui: &mut Ui, l: Lang) {
@@ -56,14 +58,16 @@ impl App {
             Sort::Size,
         ] {
             dirty |= ui
-                .radio_value(&mut self.filter.sort, mode, l.sort(mode))
+                .radio_value(&mut self.browse.filter.sort, mode, l.sort(mode))
                 .changed()
         }
-        dirty |= ui.checkbox(&mut self.filter.reverse, l.reverse()).changed();
+        dirty |= ui
+            .checkbox(&mut self.browse.filter.reverse, l.reverse())
+            .changed();
 
         if dirty {
             self.reorder();
-            self.scroll_to = Some(ScrollTo::Center);
+            self.browse.scroll_to = Some(ScrollTo::Center);
         }
     }
     fn preferences(&mut self, ui: &mut Ui, l: Lang) {
@@ -113,7 +117,7 @@ impl App {
         let mut changed = ui
             .radio_value(&mut self.settings.editor, None, l.system())
             .changed();
-        for e in &self.lib.editors {
+        for e in &self.browse.lib.editors {
             let name = Path::new(e).file_stem().unwrap().to_string_lossy();
             changed |= ui
                 .radio_value(&mut self.settings.editor, Some(e.clone()), name)
@@ -128,12 +132,12 @@ impl App {
         }
     }
     fn show_stats(&self, ui: &mut Ui, l: Lang) {
-        let q = self.pool.queue.counts();
+        let q = self.decode.pool.queue.counts();
         let p = |v| bench::percentile(self.times.iter().copied().collect(), v);
         let fps = 1000. / p(0.5).max(0.1);
         let rss = Host.process_rss_bytes().unwrap_or(0) as f64 / 1e6;
-        let grid = self.textures.bytes as f64 / 1e6;
-        let stats=format!("{fps:.0} fps    p95 {:.2} ms    RSS {rss:.1} MB    {} {grid:.1} MB    {} {}    {} {}    {} {}",p(0.95),l.grid(),l.active(),q.active,l.cancelled(),q.cancelled_before_decode,l.errors(),self.failed.len());
+        let grid = self.decode.textures.bytes as f64 / 1e6;
+        let stats=format!("{fps:.0} fps    p95 {:.2} ms    RSS {rss:.1} MB    {} {grid:.1} MB    {} {}    {} {}    {} {}",p(0.95),l.grid(),l.active(),q.active,l.cancelled(),q.cancelled_before_decode,l.errors(),self.decode.failed.len());
         ui.monospace(format!("{stats}    FullRes {}/1", q.full_active));
     }
     pub fn header(&mut self, ctx: &Context) {
@@ -145,7 +149,7 @@ impl App {
             .exact_height(BAR_HEIGHT)
             .frame(frame)
             .show(ctx, |ui| {
-                if self.auto || self.sheet.active() {
+                if self.auto || self.tasks.sheet.active() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -202,7 +206,7 @@ impl App {
             .exact_height(BAR_HEIGHT)
             .frame(frame)
             .show(ctx, |ui| {
-                if self.auto || self.sheet.active() {
+                if self.auto || self.tasks.sheet.active() {
                     ui.disable();
                 }
                 ui.spacing_mut().item_spacing.x = 4.;
@@ -222,10 +226,11 @@ impl App {
     }
     fn breadcrumb(&self, ui: &mut Ui) {
         let path = self
+            .browse
             .selection
             .focus
             .map_or(self.settings.last.as_path(), |i| {
-                self.files[i].path.as_path()
+                self.browse.files[i].path.as_path()
             });
         let crumbs = path
             .components()
@@ -262,7 +267,7 @@ impl App {
     }
     pub fn set_columns(&mut self, n: usize) {
         self.settings.columns = n;
-        self.scroll_to = Some(ScrollTo::Center);
+        self.browse.scroll_to = Some(ScrollTo::Center);
         self.save();
     }
     fn browse(&mut self, ui: &mut Ui, l: Lang) {
@@ -305,19 +310,19 @@ impl App {
             }
         });
         ui.separator();
-        let sort = format!("{} · {}", l.sort_by(), l.sort(self.filter.sort));
+        let sort = format!("{} · {}", l.sort_by(), l.sort(self.browse.filter.sort));
         menu(
             ui,
             Icon::Sort,
             &sort,
-            self.filter.reverse || self.filter.sort != Sort::Name,
+            self.browse.filter.reverse || self.browse.filter.sort != Sort::Name,
             true,
             |ui| self.sort_menu(ui, l),
         );
-        let filtered = self.filter.rejected
-            || self.filter.ratings.contains(&true)
-            || self.filter.labels.contains(&true)
-            || !self.filter.text.is_empty();
+        let filtered = self.browse.filter.rejected
+            || self.browse.filter.ratings.contains(&true)
+            || self.browse.filter.labels.contains(&true)
+            || !self.browse.filter.text.is_empty();
         let r = menu(ui, Icon::Filter, l.filter(), filtered, true, |ui| {
             self.filter_menu(ui, l)
         });
@@ -342,7 +347,8 @@ impl App {
             self.hud ^= true;
         }
         let quick = self.quick.is_open();
-        let single = quick || (self.mode() == ViewMode::Preview && self.selection.focus.is_some());
+        let single =
+            quick || (self.mode() == ViewMode::Preview && self.browse.selection.focus.is_some());
         let compare = !quick && self.mode() == ViewMode::PreviewCompare;
         ui.add_enabled_ui(single, |ui| {
             if icon(ui, Icon::Info, single && self.inspect, l.info()).clicked() {
@@ -353,7 +359,8 @@ impl App {
             let zoom = if quick {
                 self.quick.zoom
             } else if compare {
-                self.review.scale(self.selection.focus.unwrap_or_default())
+                self.review
+                    .scale(self.browse.selection.focus.unwrap_or_default())
             } else if single {
                 self.zoom
             } else {
@@ -390,15 +397,15 @@ impl App {
         });
         let (r, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
         if (single || compare)
-            && (self.textures.uploading() || self.pending.iter().any(|k| k.1 == FULL))
+            && (self.decode.textures.uploading() || self.decode.pending.iter().any(|k| k.1 == FULL))
         {
             Spinner::new().paint_at(ui, r);
         }
     }
     fn readout(&self, ui: &mut Ui, l: Lang) {
-        let total = self.files.len();
-        let count = self.order.len();
-        let selected = self.selection.ids.len();
+        let total = self.browse.files.len();
+        let count = self.browse.order.len();
+        let selected = self.browse.selection.ids.len();
         let mut text = if count != total || selected > 1 {
             format!(
                 "{count}/{total} {}  ·  {selected} {}",
@@ -407,6 +414,7 @@ impl App {
             )
         } else {
             let gb = self
+                .browse
                 .files
                 .iter()
                 .map(|p| p.size + p.companion_size)
@@ -415,8 +423,8 @@ impl App {
             format!("{total} {}  ·  {gb:.2} GB", l.photos())
         };
         if self.mode() == ViewMode::Preview && selected == 1 {
-            if let Some(i) = self.selection.focus {
-                let p = &self.files[i];
+            if let Some(i) = self.browse.selection.focus {
+                let p = &self.browse.files[i];
                 text += &format!("     {:.1} MB", p.size as f64 / 1e6);
                 for part in [&p.info.resolution, &p.info.date] {
                     if !part.trim().is_empty() {
