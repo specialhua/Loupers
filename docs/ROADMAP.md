@@ -2,7 +2,7 @@
 
 Loupers is a lightweight desktop utility for culling, rating and labeling photos directly on disks and SD cards. Preserve pixels, leave RAW files untouched and keep metadata compatible with Lightroom and Bridge. See [AGENTS.md](../AGENTS.md) for architecture, safety rules and non-goals.
 
-**Next up is Phase 5.0 only.** Establish a baseline and report findings before changing the decoder, memory policy or product behavior.
+**Next up is Phase 4.1.** Then complete Phase 5.0 and review the measurements before starting any Phase 5 optimizations.
 
 ## Completed work
 
@@ -12,6 +12,13 @@ Loupers is a lightweight desktop utility for culling, rating and labeling photos
 | [v0.2.0](releases/v0.2.0.md) | Grid quick look, background batch jobs, RAW guardrails and CI. [Historical memory results](M3.3-MEMORY.md) |
 | [v0.3.0](releases/v0.3.0.md) | [1 · Safe writes and explicit RAW decoding](PHASE1.md), [2 · Large folders and similarity](PHASE2.md), [3 · Burst overview and culling](PHASE3.md) |
 | Unreleased | [4 · Optional CRC32 copy verification, grouped UI state and testable domain rules](PHASE4.md) |
+
+## Phase 4.1 — Choose the preview source for RAW + JPEG pairs
+
+- [ ] Turn the source badge into a selector in Preview, Grid quick look, Compare and Review. Offer Auto (current default), Companion JPEG first for camera-rendered output, Embedded JPEG first and budgeted half-size RAW. Keep full-sensor decoding behind per-photo confirmation with `F`.
+- [ ] Add a shortcut (proposed `J`) to toggle between the companion JPEG and the RAW-side preview. Show the actual source and decoded dimensions. If a source is missing, corrupt or over budget, keep a usable preview and explain the fallback.
+- [ ] Keep the pair as one photo. Preserve zoom, focus point, selection and existing metadata, rename and Trash targets. Discard stale results and avoid retaining two full-resolution versions of the same photo.
+- [ ] Test with visibly distinct JPEGs, different dimensions and orientations, unavailable sources and rapid switching while zoomed. Verify the displayed image matches the badge and culling still targets the original pair.
 
 ## Phase 5 — Lower the cost of high-resolution inspection
 
