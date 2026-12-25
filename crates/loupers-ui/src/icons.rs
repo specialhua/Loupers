@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub enum Icon {
     Grid,
+    Down,
     Sidebar,
     Sort,
     Filter,
@@ -63,6 +64,7 @@ pub fn paint(p: &Painter, center: Pos2, icon: Icon, color: Color32) {
     };
     use Icon::*;
     match icon {
+        Down => line(&[(4., 6.), (8., 10.), (12., 6.)]),
         Grid => {
             for y in [3., 8., 13.] {
                 for x in [3., 8., 13.] {

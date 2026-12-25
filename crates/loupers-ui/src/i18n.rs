@@ -135,8 +135,17 @@ info => ("EXIF details","EXIF 详情"),
 }
 
 strings! {
+    raw_preference => ("Default RAW preview", "默认 RAW 预览来源"),
+    raw_this_photo => ("Load full-resolution RAW", "以全尺寸 RAW 加载"),
+    raw_half_hint => ("Decode at half the width and height, about a quarter of the pixels.", "按约一半的宽、高解码，像素总数约为原图的四分之一。"),
+    raw_choice => ("RAW preview source", "RAW 预览来源"),
+    raw_auto => ("Auto", "自动"),
+    raw_pair_first => ("Companion JPEG first", "配对 JPEG 优先"),
+    raw_embedded_first => ("Embedded JPEG first", "内嵌 JPEG 优先"),
+    raw_toggle => ("J · Companion JPEG / Half-size RAW", "J · 配对 JPEG / 半尺寸 RAW"),
+    raw_fallback => ("Preferred source unavailable · using fallback", "首选来源不可用，已使用备用预览"),
     raw_title => ("Full-resolution RAW","全尺寸 RAW"),
-    raw_cost => ("Estimated decode buffers. Decoding may take several seconds and use additional memory.","预计解码缓冲区。解码可能耗时数秒，实际内存占用会更高。"),
+    raw_cost => ("Estimated decode buffers. Decoding may take several seconds and use more memory. Confirm once per app session.","以上为解码缓冲区估算值。解码可能耗时数秒，实际内存占用会更高。确认后，本次运行期间不再提示。"),
     raw_decode => ("Decode","开始解码"),
     raw_loading => ("Decoding RAW · Esc to cancel","正在解码 RAW · Esc 取消"),
     raw_embedded => ("Embedded JPEG","内嵌 JPEG"),

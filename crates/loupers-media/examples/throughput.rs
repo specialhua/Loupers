@@ -14,6 +14,7 @@ fn main() {
         for (id, p) in paths.iter().cycle().take(count).enumerate() {
             pool.queue.submit(Job {
                 companion: None,
+                raw_preview: Default::default(),
                 confirmed_bytes: None,
                 generation: 0,
                 id: id as u64,

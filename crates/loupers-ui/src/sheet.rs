@@ -1185,6 +1185,39 @@ mod m31_tests {
     }
 
     #[test]
+    fn rating_companion_preview_still_writes_raw_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = tmp.path().join("A.dng");
+        let jpg = tmp.path().join("A.JPG");
+        let sensor = loupers_media::fixtures::dng();
+        let rendered = loupers_media::fixtures::jpeg(5, 1);
+        fs::write(&raw, &sensor).unwrap();
+        fs::write(&jpg, &rendered).unwrap();
+        let (ctx, mut app) = make_app(tmp.path(), false);
+        assert_eq!(app.browse.files.len(), 1);
+        app.select(0, Modifiers::NONE);
+        app.settings.raw_preview = RawPreview::Companion;
+        let id = app.browse.ids[0];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.decode.textures.has((id, PREVIEW)) {
+            assert!(Instant::now() < deadline);
+            app.plan(&ctx, vec![], vec![]);
+            app.drain(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            app.decode.textures.displayed(id).unwrap().0,
+            Source::Companion
+        );
+        app.act(actions::Action::Rate(4));
+        drain_job(&ctx, &mut app);
+        assert!(raw.with_extension("xmp").is_file());
+        assert_eq!(xmp::read(&raw, &Host).unwrap().rating, 4);
+        assert_eq!(fs::read(&raw).unwrap(), sensor);
+        assert_eq!(fs::read(&jpg).unwrap(), rendered);
+    }
+
+    #[test]
     fn external_xmp_edit_immediately_after_batch_is_picked_up() {
         let tmp = tempfile::tempdir().unwrap();
         let dng = loupers_media::fixtures::dng();

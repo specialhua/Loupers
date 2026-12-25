@@ -387,6 +387,7 @@ struct DecodeState {
     full_deferred: HashSet<PhotoId>,
     last_active_tile: Option<PhotoId>,
     sensor: sensor::Inspection,
+    raw_cost_acknowledged: bool,
     debounce: zoom::Debounce,
 }
 impl DecodeState {
@@ -464,6 +465,7 @@ impl App {
                 full_deferred: HashSet::new(),
                 last_active_tile: None,
                 sensor: Default::default(),
+                raw_cost_acknowledged: false,
                 debounce: Default::default(),
             },
             browse: BrowseState {
@@ -1005,6 +1007,11 @@ impl App {
             }
         }
         self.decode.pool.queue.submit(Job {
+            raw_preview: if self.browse.files[i].raw && matches!(tier, PREVIEW | FULL) {
+                self.settings.raw_preview
+            } else {
+                RawPreview::Auto
+            },
             confirmed_bytes,
             companion: self.browse.files[i]
                 .companions
@@ -1213,7 +1220,8 @@ impl App {
                     || self.browse.files[i].size >= 64 << 20
                     || (t == PREVIEW
                         && self.browse.files[i].raw
-                        && self.browse.files[i].companions.is_empty())))
+                        && (self.browse.files[i].companions.is_empty()
+                            || self.settings.raw_preview == RawPreview::Half))))
         });
         let wanted: HashMap<_, _> = jobs
             .iter()
@@ -1282,12 +1290,13 @@ impl App {
                 .collect()
         };
         let protected = self.active_tile(&tiles).map(|i| self.browse.ids[i]);
-        if let Some(id) = protected
-            .filter(|&id| !grid_only && self.decode.sensor.waiting_for(id) && !full.contains(&id))
-        {
-            full.push(id);
+        // Explicit RAW is a source choice for this photo, independent of zoom.
+        self.reconcile_sensor(protected.filter(|_| !grid_only));
+        if let Some((id, _)) = self.decode.sensor.confirmed {
+            if !full.contains(&id) {
+                full.push(id);
+            }
         }
-        self.reconcile_sensor(protected.filter(|id| full.contains(id)));
         self.decode.debounce.retain(&full);
         self.decode.textures.release_full(&full);
         self.decode.full_deferred.retain(|id| full.contains(id));
@@ -1310,7 +1319,8 @@ impl App {
             }
             if grid_only && j.tier == PREVIEW {
                 if let Ok(frame) = r {
-                    if !self.decode.textures.has((j.id, THUMB)) {
+                    if j.raw_preview == RawPreview::Auto && !self.decode.textures.has((j.id, THUMB))
+                    {
                         self.store_thumb(
                             ctx,
                             j.id,
@@ -1362,7 +1372,10 @@ impl App {
                         self.store_thumb(ctx, j.id, &img, frame.source, false);
                         continue;
                     }
-                    if j.tier == PREVIEW && !self.decode.textures.has((j.id, THUMB)) {
+                    if j.tier == PREVIEW
+                        && j.raw_preview == RawPreview::Auto
+                        && !self.decode.textures.has((j.id, THUMB))
+                    {
                         let thumb = downsample_rgba(&img, 256);
                         self.store_thumb(ctx, j.id, &thumb, frame.source, true);
                         self.decode.pending.remove(&(j.id, THUMB));
@@ -1480,7 +1493,6 @@ impl eframe::App for App {
         }
         self.drain(ctx);
         self.decode.textures.pump(ctx);
-        self.finish_sensor();
         if self.mode() == ViewMode::Review {
             self.overlay(ctx);
             self.poll_active_job(ctx);

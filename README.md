@@ -49,7 +49,7 @@ A lightweight, fast RAW photo culling and organization desktop app written in Ru
 - **Supported formats** — major camera RAWs via LibRaw (`RAF`, `NEF`, `ARW`, `CR2`, `CR3`, `DNG`, etc.) plus `JPEG`, `PNG`, `HEIC`/`HEIF`/`HIF`, `TIFF`, and `PSD` (videos open in your external player; exact decoding/metadata support varies by format and OS)
 - **RAW+companion deduplication** — pairs RAW + `JPG`/`HEIC`/`HIF` into one card (`+JPG` badge) and moves, copies, or renames paired files and sidecars together
 - **Preview & full-width Grid views** — adjustable 1–3 column strip + dominant preview pane, or full-width adaptive Grid (`G`; `Space` quick-look zoom overlay; double-click any photo to return to Preview)
-- **RAW inspection** — Preview, Grid quick look, Compare and Review prefer a suitable embedded JPEG, then a matched JPEG, then a half-size RAW within budget. The overlay shows the active source and decoded dimensions. `Z` inspects that source at `1:1`. If the budget is exceeded, the current preview stays visible when available.
+- **RAW preview source** — Click the source badge in Preview, Grid quick look, Compare or Review. The choice applies across photos and is saved. Auto tries a suitable embedded JPEG, a companion JPEG, then half-size RAW. Choose Companion JPEG first for the camera’s standalone JPG, Embedded JPEG first for the preview inside the RAW, or Half-size RAW for a budgeted LibRaw decode. The badge shows the actual source and decoded size, including fallbacks. `Z` uses that source for 1:1.
 - **Culling & Adobe XMP compatibility** — 1–5 star ratings, 5 color labels (Lightroom / Bridge naming), session reject or optional XMP `-1` persistence, off-UI-thread batch XMP write-back with progress/cancel, and reversible Trash on macOS (`Cmd+Z`)
 - **Side-by-side compare & burst review** — automatic 2–4 photo compare with synced/independent zoom & pan, similarity burst scan, and fullscreen Review (`R`, `K` to keep focused and reject the rest of the group)
 - The similarity scan runs in the background. It reuses unchanged photos in the current folder and regroups at 50%, 65%, 75% or 90% without decoding again. See the [10,000-photo benchmark](docs/PHASE2.md).
@@ -89,7 +89,8 @@ Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifi
 | `A` / `X` (`Del`) | Approve (Green) / toggle Reject |
 | `Opt+1`–`5` / `Opt+6`–`0` / `Opt+X` | Filter by rating / color label / rejected |
 | `C` / `G` / `Z` | Toggle sidebar / toggle Grid & Preview / toggle `1:1` & Fit zoom |
-| `F` | Estimate memory for the active RAW and confirm full-sensor decoding. Press `Esc` to cancel. Switching photos or returning to Fit restores the default policy. |
+| `J` | Switch between the companion JPEG and half-size RAW. Use the badge to return to Auto. |
+| `F` | Load full-resolution RAW from the source menu or press `F`. Confirm memory use once per app session. Each photo still gets a budget check. Loading preserves zoom, and Fit keeps the full-resolution source. Switch photos or choose another source to exit. Press `Esc` to cancel loading. |
 | `Space` | Quick-look zoom overlay in Grid (`←` `→` step, `Z`/double-click `1:1`, `Space`/`Esc` close) |
 | Wheel / Pinch / Drag / Double-click | Zoom / pan / toggle `1:1` (double-click in Grid opens Preview) |
 | `R` / `[` `]` / `K` / `Esc` | Fullscreen Review / prev & next group / keep focused & reject group / exit |

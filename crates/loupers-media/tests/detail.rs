@@ -45,6 +45,7 @@ fn raw_rotation_and_companion_fallback() {
     let pool = Pool::new(4, || {});
     pool.queue.submit(Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,
@@ -66,6 +67,7 @@ fn cancel_superseded_detail_while_worker_is_busy() {
     let queue = Scheduler::default();
     let job = |id, tier| Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         id,
         tier,
@@ -108,6 +110,7 @@ fn full_demosaic_bypasses_embedded_preview_and_tracks_path() {
     let pool = Pool::with_platform(2, || {}, None, true);
     pool.queue.submit(Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,
@@ -180,6 +183,7 @@ fn preview_and_detail_follow_matched_jpeg_without_changing_raw_target() {
             path: path.clone(),
             companion: Some(pair.clone()),
             tier,
+            raw_preview: Default::default(),
             confirmed_bytes,
         });
         let (job, result) = pool.rx.recv().unwrap();
@@ -229,4 +233,89 @@ fn preview_and_detail_follow_matched_jpeg_without_changing_raw_target() {
     let retained = decode(DecodeTier::PreviewScreen, None).unwrap();
     assert_eq!(retained.source, Source::Embedded);
     assert!(retained.warning.is_some());
+}
+
+#[test]
+fn explicit_preview_sources_keep_identity_orientation_and_budgets() {
+    use loupers_media::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("A.dng");
+    let jpg = dir.path().join("a.JpG");
+    let embedded = fixtures::embedded(&preview(), 6);
+    fs::write(&raw, &embedded).unwrap();
+    fs::write(&jpg, fixtures::jpeg(5, 1)).unwrap();
+    let pool = Pool::new(1, || {});
+    let decode = |tier, raw_preview| {
+        pool.queue.submit(Job {
+            id: 7,
+            generation: 0,
+            priority: Priority::Preview,
+            path: raw.clone(),
+            companion: Some(jpg.clone()),
+            confirmed_bytes: None,
+            tier,
+            raw_preview,
+        });
+        let (job, frame) = pool.rx.recv().unwrap();
+        assert_eq!(job.path, raw);
+        frame.unwrap()
+    };
+    for tier in [DecodeTier::PreviewScreen, DecodeTier::FullRes] {
+        for choice in [RawPreview::Auto, RawPreview::Embedded] {
+            let f = decode(tier, choice);
+            assert_eq!(f.source, Source::Embedded);
+            assert!(f.image.height > f.image.width);
+            assert!(f.image.rgba8[2] > 220);
+        }
+        let f = decode(tier, RawPreview::Companion);
+        assert_eq!(f.source, Source::Companion);
+        assert_eq!((f.image.width, f.image.height), (384, 256));
+        assert!(f.image.rgba8[2] < 20);
+        // A TIFF containing just an embedded JPEG has no decodable sensor plane.
+        assert_eq!(decode(tier, RawPreview::Half).source, Source::Embedded);
+    }
+    assert_eq!(fs::read(&raw).unwrap(), embedded);
+    // Even an explicitly selected JPEG must respect the encoded detail cap.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&jpg)
+        .unwrap()
+        .set_len((32 << 20) + 1)
+        .unwrap();
+    assert_eq!(
+        decode(DecodeTier::FullRes, RawPreview::Companion).source,
+        Source::Embedded
+    );
+    fs::write(&jpg, b"broken").unwrap();
+    assert_eq!(
+        decode(DecodeTier::PreviewScreen, RawPreview::Companion).source,
+        Source::Embedded
+    );
+    fs::remove_file(&jpg).unwrap();
+    assert_eq!(
+        decode(DecodeTier::FullRes, RawPreview::Companion).source,
+        Source::Embedded
+    );
+    fs::write(&jpg, preview()).unwrap();
+    fs::write(&raw, fixtures::embedded(&fixtures::jpeg(5, 1), 1)).unwrap();
+    assert_eq!(
+        decode(DecodeTier::FullRes, RawPreview::Embedded).source,
+        Source::Embedded
+    );
+    assert_eq!(
+        decode(DecodeTier::FullRes, RawPreview::Auto).source,
+        Source::Companion
+    );
+    fs::write(&raw, fixtures::dng()).unwrap();
+    for tier in [DecodeTier::PreviewScreen, DecodeTier::FullRes] {
+        let f = decode(tier, RawPreview::Half);
+        assert_eq!(f.source, Source::Half);
+        assert_eq!((f.image.width, f.image.height), (128, 96));
+    }
+    assert_eq!(
+        pool.detail_stats
+            .libraw_full_demosaic
+            .load(Ordering::Relaxed),
+        0
+    );
 }

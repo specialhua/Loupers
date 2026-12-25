@@ -147,7 +147,14 @@ impl Options<'_> {
         if let Some(frame) = self.thumbnails.and_then(|c| cache::thumb(c, p.id, true)) {
             return Some(Feature::new(frame.image));
         }
-        let frame = preview(&p.path, 256, Some(self.host), p.companion.as_deref()).ok()?;
+        let frame = preview(
+            &p.path,
+            256,
+            Some(self.host),
+            p.companion.as_deref(),
+            RawPreview::Auto,
+        )
+        .ok()?;
         let img = frame.image;
         if let Some(c) = self.thumbnails {
             cache::save_thumb(c, p.id, &img, frame.source, false)

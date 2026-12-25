@@ -622,8 +622,13 @@ impl App {
         let size = base.size() * z;
         *pan_val += response.drag_delta() / size;
         let limit = ((size - r.size()) * 0.5).max(Vec2::ZERO) / size;
-        *pan_val = pan_val.clamp(-limit, limit);
-        let dest = Rect::from_center_size(r.center() + *pan_val * size, size);
+        // A temporary thumbnail at 1:1 can be smaller than the viewport.
+        // Clamp its drawing without losing the requested focus for the incoming detail.
+        let visible_pan = pan_val.clamp(-limit, limit);
+        if full.is_some() || !zoom::wants_detail(zoom_cur) || response.dragged() {
+            *pan_val = visible_pan;
+        }
+        let dest = Rect::from_center_size(r.center() + visible_pan * size, size);
         if let Some((_, tiles)) = full {
             for (part, tex) in tiles {
                 let tile = Rect::from_min_size(

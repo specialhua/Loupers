@@ -16,6 +16,7 @@ fn real_raw_pool() {
     for id in 0..40 {
         pool.queue.submit(Job {
             companion: None,
+            raw_preview: Default::default(),
             confirmed_bytes: None,
             priority: Priority::Visible,
             generation: 0,
@@ -47,6 +48,7 @@ fn real_raw_pool() {
     let explicit = Pool::with_platform(2, || {}, None, true);
     explicit.queue.submit(Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         priority: Priority::Preview,
         generation: 0,

@@ -63,12 +63,12 @@ fn sensor(
     raw::Raw::new()?.decode_scaled(p, half, max_dim, confirmed)
 }
 pub fn decode_full_demosaic(p: &Path) -> Result<DecodedImage, String> {
-    detail(p, None, Some(u64::MAX), None, None).map(|f| f.image)
+    detail(p, None, Some(u64::MAX), None, None, RawPreview::Auto).map(|f| f.image)
 }
-fn high_res(data: &[u8], o: u8) -> Option<DynamicImage> {
+fn high_res(data: &[u8], o: u8, explicit: bool) -> Option<DynamicImage> {
     let reader = || ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Jpeg);
     let (w, h) = reader().into_dimensions().ok()?;
-    if w.max(h) < 1920 {
+    if !explicit && w.max(h) < 1920 {
         return None;
     }
     // Decode straight into a single RGBA surface. zune is also the image
@@ -160,78 +160,103 @@ fn resized(mut img: DynamicImage, n: u32) -> DecodedImage {
     rgba(img)
 }
 
-fn raw_preview(p: &Path, dim: Option<u32>, pair: Option<&Path>) -> Result<Frame, String> {
-    if dim == Some(0) {
-        return Err("zero dimension".into());
-    }
-    let mut backup = None;
-    if let Ok((Some(data), o)) = extract::embedded(p) {
-        if let Some(n) = dim {
-            if let Some(im) = fast::bytes(&data, n, o) {
-                let image = resized(im, n);
-                let suitable = image.width.max(image.height) >= n;
-                let frame = Frame::new(image, Source::Embedded);
-                if suitable {
-                    return Ok(frame);
-                }
-                backup = Some(frame);
-            }
-        } else if let Some(im) = high_res(&data, o) {
-            return Ok(Frame::new(rgba(im), Source::Embedded));
-        }
-    }
-    let candidates = pair.map(Path::to_owned).into_iter().chain(
+fn embedded_preview(p: &Path, dim: Option<u32>, explicit: bool) -> Option<Frame> {
+    let (data, o) = extract::embedded(p).ok()?;
+    let data = data?;
+    let img = match dim {
+        Some(n) => resized(fast::bytes(&data, n, o)?, n),
+        None => rgba(high_res(&data, o, explicit)?),
+    };
+    Some(Frame::new(img, Source::Embedded))
+}
+
+fn companion_preview(
+    p: &Path,
+    pair: Option<&Path>,
+    dim: Option<u32>,
+    explicit: bool,
+) -> Option<Frame> {
+    use std::io::Read;
+    let mut candidates = pair.map(Path::to_owned).into_iter().chain(
         ["JPG", "jpg", "JPEG", "jpeg"]
             .into_iter()
             .filter(|_| pair.is_none())
             .map(|ext| p.with_extension(ext)),
     );
-    for path in candidates {
-        if !path.is_file() || path.is_symlink() {
-            continue;
+    candidates.find_map(|path| {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
         }
-        let Some((w, h)) = ImageReader::open(&path)
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
-        else {
-            continue;
+        let img = match dim {
+            Some(n) => resized(fast::file(&path, n)?, n),
+            None => {
+                if meta.len() > 32 << 20 {
+                    return None;
+                }
+                let mut data = Vec::new();
+                std::fs::File::open(&path)
+                    .ok()?
+                    .take(32 << 20)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                rgba(high_res(&data, 0, explicit)?)
+            }
         };
-        let long = w.max(h);
-        if let Some(n) = dim {
-            if let Some(img) = fast::file(&path, n) {
-                let frame = Frame::new(resized(img, n), Source::Companion);
-                if long >= n {
-                    return Ok(frame);
+        Some(Frame::new(img, Source::Companion))
+    })
+}
+
+fn raw_preview(
+    p: &Path,
+    dim: Option<u32>,
+    pair: Option<&Path>,
+    preference: RawPreview,
+) -> Result<Frame, String> {
+    if dim == Some(0) {
+        return Err("zero dimension".into());
+    }
+    use RawPreview::*;
+    // Explicit JPEG choices allow a smaller image while retaining size/buffer limits.
+    // Auto still prefers a suitable JPEG, then budgeted half-size RAW.
+    let order = match preference {
+        Auto | Embedded => [Embedded, Companion, Half],
+        Companion => [Companion, Embedded, Half],
+        Half => [Half, Embedded, Companion],
+    };
+    let mut backup: Option<Frame> = None;
+    let mut error = None;
+    for choice in order {
+        let explicit = choice == preference;
+        let frame = match choice {
+            Embedded => embedded_preview(p, dim, explicit),
+            Companion => companion_preview(p, pair, dim, explicit),
+            Half => match sensor(p, true, dim, None) {
+                Ok(img) => return Ok(Frame::new(img, Source::Half)),
+                Err(e) => {
+                    error = Some(e);
+                    continue;
                 }
-                if backup
-                    .as_ref()
-                    .is_none_or(|b| b.image.width.max(b.image.height) < long)
-                {
-                    backup = Some(frame)
-                }
-            }
-        } else if long >= 1920 && path.metadata().is_ok_and(|m| m.len() <= 32 << 20) {
-            use std::io::Read;
-            let mut data = Vec::new();
-            if std::fs::File::open(&path)
-                .and_then(|f| f.take(32 << 20).read_to_end(&mut data))
-                .is_ok()
-            {
-                if let Some(img) = high_res(&data, 0) {
-                    return Ok(Frame::new(rgba(img), Source::Companion));
-                }
-            }
+            },
+            Auto => unreachable!(),
+        };
+        let Some(frame) = frame else { continue };
+        let long = frame.image.width.max(frame.image.height);
+        if explicit || dim.is_none_or(|n| long >= n) {
+            return Ok(frame);
+        }
+        if backup
+            .as_ref()
+            .is_none_or(|old| old.image.width.max(old.image.height) < long)
+        {
+            backup = Some(frame);
         }
     }
-    match sensor(p, true, dim, None) {
-        Ok(img) => Ok(Frame::new(img, Source::Half)),
-        Err(e) => match backup {
-            Some(mut frame) => {
-                frame.warning = Some(e);
-                Ok(frame)
-            }
-            None => Err(e),
-        },
+    if let Some(mut frame) = backup {
+        frame.warning = error;
+        Ok(frame)
+    } else {
+        Err(error.unwrap_or_else(|| "No usable RAW preview".into()))
     }
 }
 
@@ -241,13 +266,14 @@ fn detail(
     confirmed: Option<u64>,
     stats: Option<&DetailStats>,
     pair: Option<&Path>,
+    preference: RawPreview,
 ) -> Result<Frame, String> {
     let _permit = FULL_GATE.lock().unwrap_or_else(|e| e.into_inner());
     if catalog::RAW.contains(&catalog::ext(p).as_str()) {
         let frame = if confirmed.is_some() {
             Frame::new(sensor(p, false, None, confirmed)?, Source::Sensor)
         } else {
-            raw_preview(p, None, pair)?
+            raw_preview(p, None, pair, preference)?
         };
         if let Some(s) = stats {
             let counter = match frame.source {
@@ -362,12 +388,12 @@ impl MediaDecoder for Decoder {
     }
     fn decode_thumbnail(&self, p: &Path, n: u32) -> Result<DecodedImage, String> {
         if catalog::RAW.contains(&catalog::ext(p).as_str()) {
-            return raw_preview(p, Some(n), None).map(|f| f.image);
+            return raw_preview(p, Some(n), None, RawPreview::Auto).map(|f| f.image);
         }
         load(p, Some(n))
     }
     fn decode_full_res(&self, p: &Path) -> Result<DecodedImage, String> {
-        detail(p, None, None, None, None).map(|f| f.image)
+        detail(p, None, None, None, None, RawPreview::Auto).map(|f| f.image)
     }
 }
 fn preview(
@@ -375,6 +401,7 @@ fn preview(
     n: u32,
     platform: Option<&dyn Thumbnail>,
     pair: Option<&Path>,
+    preference: RawPreview,
 ) -> Result<Frame, String> {
     let ext = catalog::ext(path);
     let raw = catalog::RAW.contains(&ext.as_str());
@@ -396,7 +423,7 @@ fn preview(
         }
     }
     if raw {
-        return raw_preview(path, Some(n), pair);
+        return raw_preview(path, Some(n), pair, preference);
     }
     let embedded = matches!(ext.as_str(), "tif" | "tiff")
         .then(|| {
@@ -458,6 +485,7 @@ impl Pool {
                                 j.confirmed_bytes.or(demosaic.then_some(u64::MAX)),
                                 Some(&stats),
                                 j.companion.as_deref(),
+                                j.raw_preview,
                             );
                             let after = stats.embedded_full.load(Ordering::Relaxed);
                             if after > before {
@@ -465,7 +493,13 @@ impl Pool {
                             }
                             res
                         } else {
-                            preview(&j.path, n, platform.as_deref(), j.companion.as_deref())
+                            preview(
+                                &j.path,
+                                n,
+                                platform.as_deref(),
+                                j.companion.as_deref(),
+                                j.raw_preview,
+                            )
                         };
                         if q.finish(&j) {
                             if tx.send((j, r)).is_err() {

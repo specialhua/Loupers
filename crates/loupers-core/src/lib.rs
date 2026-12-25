@@ -55,6 +55,27 @@ pub enum Priority {
     Visible,
     Preview,
 }
+/// Display preference only. Full-sensor work still requires confirmed_bytes.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RawPreview {
+    #[default]
+    Auto,
+    Companion,
+    Embedded,
+    Half,
+}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Job {
     pub priority: Priority,
@@ -63,6 +84,7 @@ pub struct Job {
     pub path: PathBuf,
     pub tier: DecodeTier,
     pub companion: Option<PathBuf>,
+    pub raw_preview: RawPreview,
     /// Only valid for an explicitly confirmed FullRes request.
     pub confirmed_bytes: Option<u64>,
 }
@@ -214,6 +236,7 @@ fn ordering_and_cancel() {
     for priority in [Priority::Visible, Priority::Prefetch, Priority::Preview] {
         q.submit(Job {
             companion: None,
+            raw_preview: Default::default(),
             confirmed_bytes: None,
             priority,
             generation: 0,
@@ -239,6 +262,7 @@ fn finished_before_switch_never_uploads_after_switch() {
     let q = Scheduler::default();
     q.submit(Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         priority: Priority::Visible,
         generation: 0,
@@ -291,6 +315,7 @@ fn viewport_overlap() {
     for id in 0..6 {
         q.submit(Job {
             companion: None,
+            raw_preview: Default::default(),
             confirmed_bytes: None,
             generation: 0,
             id,
@@ -316,6 +341,7 @@ fn preview_concurrency_bounded_and_paused_during_full_res() {
     let q = Scheduler::default();
     let job = |id, tier, priority| Job {
         companion: None,
+        raw_preview: Default::default(),
         confirmed_bytes: None,
         generation: 0,
         id,

@@ -47,6 +47,7 @@ impl RootState {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeSetting,
+    pub raw_preview: RawPreview,
     pub copy: archive::Options,
     pub language: LangSetting,
     pub label_set: LabelSet,
@@ -64,6 +65,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeSetting::Auto,
+            raw_preview: RawPreview::Auto,
             copy: Default::default(),
             language: Default::default(),
             label_set: Default::default(),

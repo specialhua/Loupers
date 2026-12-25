@@ -122,13 +122,6 @@ impl Review {
             },
         )
     }
-    pub fn inspect_sensor(&mut self, i: usize) {
-        let mut c = self.camera(i);
-        if !zoom::wants_detail(c.scale) {
-            c.scale = 0.;
-            self.set(i, c)
-        }
-    }
     pub fn scale(&self, i: usize) -> f32 {
         self.camera(i).scale
     }
@@ -502,7 +495,10 @@ impl App {
                 let max =
                     ((Vec2::splat(1.) - frame.size() / (base.size() * z)) * 0.5).max(Vec2::ZERO);
                 c.offset = c.offset.clamp(-max, max);
-                self.review.set(i, c);
+                if full.is_some() || !zoom::wants_detail(c.scale) || resp.dragged() || factor != 1.
+                {
+                    self.review.set(i, c);
+                }
             }
             let dest = Rect::from_center_size(
                 frame.center() + c.offset * base.size() * z,
@@ -523,7 +519,6 @@ impl App {
                 clip.image(t.id(), dest, views::uv(), Color32::WHITE);
             }
         }
-        self.source_badge(ui, frame, i);
         let text = |pt, align, s: String, col| {
             paint.text(pt, align, s, FontId::proportional(12.), col);
         };
@@ -567,6 +562,7 @@ impl App {
         if self.browse.selection.focus == Some(i) {
             paint.rect_stroke(r, 3., Stroke::new(2_f32, pal.accent), StrokeKind::Inside);
         }
+        self.source_badge(ui, frame, i);
     }
 }
 

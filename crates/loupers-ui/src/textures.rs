@@ -34,6 +34,7 @@ pub struct Textures {
     pub peak: usize,
     previews: LruCache<Key, (TextureHandle, Source)>,
     preview_bytes: usize,
+    stale: HashSet<Key>,
     full: LruCache<PhotoId, FullEntry>,
     full_bytes: usize,
     full_peak_bytes: usize,
@@ -48,6 +49,7 @@ impl Default for Textures {
             peak: 0,
             previews: LruCache::unbounded(),
             preview_bytes: 0,
+            stale: HashSet::new(),
             full: LruCache::unbounded(),
             full_bytes: 0,
             full_peak_bytes: 0,
@@ -79,7 +81,7 @@ impl Textures {
         match k.1 {
             THUMB => self.items.contains(&k),
             FULL => self.full.contains(&k.0),
-            _ => self.previews.contains(&k),
+            _ => self.previews.contains(&k) && !self.stale.contains(&k),
         }
     }
     pub fn get(&mut self, k: Key) -> Option<TextureHandle> {
@@ -98,6 +100,28 @@ impl Textures {
             .peek(&(id, PREVIEW))
             .or_else(|| self.items.peek(&(id, THUMB)))
             .map(|(t, s)| (*s, t.size_vec2()))
+    }
+    // Keep screen-size previews drawable until their replacements arrive, including
+    // when the requested source fails. Never keep the old RAW detail during a switch.
+    pub fn change_raw_source(&mut self) {
+        self.stale = self
+            .previews
+            .iter()
+            .filter_map(|(&k, (_, source))| {
+                (k.1 == PREVIEW && *source != Source::Rendered).then_some(k)
+            })
+            .collect();
+        let mut keep: Vec<_> = self
+            .full
+            .iter()
+            .filter_map(|(&id, entry)| (entry.source == Source::Rendered).then_some(id))
+            .collect();
+        if let Some(upload) = &self.upload {
+            if upload.source == Source::Rendered {
+                keep.push(upload.id);
+            }
+        }
+        self.release_full(&keep);
     }
     pub fn discard_sensor(&mut self, id: PhotoId) {
         if self.upload.as_ref().is_some_and(|u| u.id == id) {
@@ -118,6 +142,7 @@ impl Textures {
             .filter_map(|(&k, _)| (!keep(k.0)).then_some(k))
             .collect();
         for k in stale {
+            self.stale.remove(&k);
             self.preview_bytes -= self.previews.pop(&k).unwrap().0.byte_size();
         }
     }
@@ -297,6 +322,11 @@ impl Textures {
         if self.has(k) {
             return;
         }
+        if self.stale.remove(&k) {
+            if let Some((t, _)) = self.previews.pop(&k) {
+                self.preview_bytes -= t.byte_size();
+            }
+        }
         let scaled;
         let (size, b) = if k.1 == THUMB && b.len() > self.thumb_budget {
             let [w, h] = size;
@@ -333,7 +363,9 @@ impl Textures {
             return;
         }
         while *used + b.len() > limit {
-            *used -= cache.pop_lru().unwrap().1 .0.byte_size()
+            let (key, (t, _)) = cache.pop_lru().unwrap();
+            self.stale.remove(&key);
+            *used -= t.byte_size()
         }
         let t = upload(size, b);
         *used += t.byte_size();
