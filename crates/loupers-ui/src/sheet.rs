@@ -510,7 +510,9 @@ impl App {
 
     fn finish_xmp(&mut self, out: XmpOutcome) {
         let l = self.lang();
-        if out.folder == self.settings.last && out.folder_gen == self.folder_gen {
+        let current = out.folder == self.settings.last && out.folder_gen == self.folder_gen;
+        let complete = current && !out.cancelled && out.succeeded == out.total;
+        if current {
             let mut fallback: Option<HashMap<PathBuf, usize>> = None;
             for entry in out.applied {
                 let idx = if self
@@ -534,6 +536,9 @@ impl App {
                 self.photo_write_seq.insert(entry.path, entry.write_seq);
                 if let Some(i) = idx {
                     let p = &mut self.files[i];
+                    if !p.raw {
+                        self.review.record_write(i);
+                    }
                     p.marks = entry.marks;
                     p.rejected = entry.rejected;
                     if let Some(size) = entry.size {
@@ -580,6 +585,7 @@ impl App {
         } else {
             format!("{} {}", l.saved(), out.succeeded)
         };
+        self.finish_keep(complete);
     }
 
     fn finish_rename(
@@ -697,7 +703,10 @@ impl App {
                 }
                 ActiveJob::Xmp { worker, .. } => match worker.join() {
                     Ok(out) => self.finish_xmp(out),
-                    Err(_) => self.status = l.failed().into(),
+                    Err(_) => {
+                        self.finish_keep(false);
+                        self.status = l.failed().into();
+                    }
                 },
                 ActiveJob::Rename { folder, worker, .. } => match worker.join() {
                     Ok((out, scanned)) => self.finish_rename(ctx, folder, out, scanned),

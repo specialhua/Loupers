@@ -13,7 +13,7 @@ pub fn uv() -> Rect {
 pub fn fit(r: Rect, s: Vec2) -> Rect {
     Rect::from_center_size(r.center(), s * (r.width() / s.x).min(r.height() / s.y))
 }
-fn draw(p: &Painter, r: Rect, t: TextureHandle) {
+pub(super) fn draw(p: &Painter, r: Rect, t: TextureHandle) {
     p.image(t.id(), fit(r, t.size_vec2()), uv(), Color32::WHITE);
 }
 fn marks(ui: &mut Ui, p: &Photo, act: &mut Option<Action>) {

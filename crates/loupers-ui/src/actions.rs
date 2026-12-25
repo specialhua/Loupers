@@ -76,7 +76,13 @@ impl App {
         if self.sheet.active() || ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
-        let cols = if self.quick.is_open() { 0 } else { self.cols };
+        let cols = if self.review.burst() {
+            self.review.burst_cols()
+        } else if self.quick.is_open() {
+            0
+        } else {
+            self.cols
+        };
         let list = ctx.input(|i| {
             i.events
                 .iter()
@@ -138,6 +144,9 @@ impl App {
                 _ => return,
             }
         }
+        if self.review.burst() && self.burst_action(action) {
+            return;
+        }
         if action == QuickLook {
             if self.mode() == ViewMode::Grid {
                 self.open_quick_look();
@@ -160,6 +169,9 @@ impl App {
             }
             Keep if self.review.open => {
                 let focus = self.selection.focus;
+                if !focus.is_some_and(|i| self.review.group().contains(&i)) {
+                    return;
+                }
                 let targets = self
                     .review
                     .group()
@@ -167,7 +179,12 @@ impl App {
                     .copied()
                     .filter(|&i| self.files[i].rejected == (Some(i) == focus))
                     .collect();
-                return self.apply_action(Reject, targets);
+                self.review.begin_keep(focus);
+                self.apply_action(Reject, targets);
+                if !self.sheet.has_job() {
+                    self.finish_keep(true);
+                }
+                return;
             }
             Keep | Prev | Next | EscapeReview => return,
             _ => {}
@@ -276,13 +293,16 @@ impl App {
                         prev_rating: self.files[i].marks.rating,
                     })
                     .collect();
-                if items.len() == 1 {
+                if items.len() == 1 && !self.review.keeping() {
                     let i = targets[0];
                     match sheet::write_photo_xmp(&items[0], &op, self.settings.label_set) {
                         Ok(entry) => {
                             let seq = self.lib.next_xmp_seq();
                             self.photo_write_seq.insert(entry.path, seq);
                             let p = &mut self.files[i];
+                            if !p.raw {
+                                self.review.record_write(i);
+                            }
                             p.marks = entry.marks;
                             p.rejected = entry.rejected;
                             if let Some(size) = entry.size {

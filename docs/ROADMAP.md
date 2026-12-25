@@ -80,20 +80,20 @@ Implemented and [tested on 10,000 synthetic JPEGs and a RICOH GR IV SD card](PHA
 
 ### Phase 3 — Make burst and similar-photo culling a core workflow
 
-Let photographers find a moment visually among hundreds of groups, compare its frames and return to the same place. Keep manual side-by-side Compare and ordinary Grid navigation unchanged.
+Implemented and [tested with 1,000 synthetic groups](PHASE3.md). Manual side-by-side Compare and ordinary Grid retain their existing controls.
 
 #### 3.1 — Group overview and comparison
 
-- [ ] **Open scan results in a virtualized grid.** Show one representative per group with a stacked-photo count, group number, capture time and review status. Load only visible thumbnails and a small prefetch margin. Preserve fixed controls and reuse the existing thumbnail budget.
-- [ ] **Choose a stable representative.** Prefer the user's explicit keep, then the highest-rated non-rejected frame, then the grouping algorithm's seed. Fall back to a readable non-rejected frame. Keep fully rejected groups visible with a clear indicator. Refresh the representative after edits without changing group order or writing metadata just to choose a cover.
-- [ ] **Move directly between overview and Review.** Use arrows to navigate, `Space` to preview, and `Enter` or double-click to compare. Let users click the group number to jump directly. Within burst results, `G` toggles overview and comparison, `[` / `]` step between groups and `Esc` backs out one level. Keep group navigation distinct from paging through four frames at a time.
-- [ ] **Preserve context.** Restore grid scroll and focus on return. When similarity changes, follow the focused photo into its new group or select the nearest remaining group if it becomes a singleton.
+- [x] **Open scan results in a virtualized grid.** Show one representative per group with a stacked-photo count, group number, capture time and review status. Load only visible thumbnails and a small prefetch margin. Preserve fixed controls and reuse the existing thumbnail budget.
+- [x] **Choose a stable representative.** Prefer the user's explicit keep, then the highest-rated non-rejected frame, then the grouping algorithm's seed. Fall back to a readable non-rejected frame. Keep fully rejected groups visible with a clear indicator. Refresh the representative after edits without changing group order or writing metadata just to choose a cover.
+- [x] **Move directly between overview and Review.** Use arrows to navigate, `Space` to preview, and `Enter` or double-click to compare. Let users click the group number to jump directly. Within burst results, `G` toggles overview and comparison, `[` / `]` step between groups and `Esc` backs out one level. Keep group navigation distinct from paging through four frames at a time.
+- [x] **Preserve context.** Restore grid scroll and focus on return. When similarity changes, follow the focused photo into its new group or select the nearest remaining group if it becomes a singleton.
 
 #### 3.2 — Scrubbing and review progress
 
-- [ ] **Preview a burst by moving horizontally over its cover.** Show frame position and restore the cover on pointer exit. Request nearby thumbnails only, cancel stale work and avoid FullRes decoding or continuous idle redraws. Hovering must leave selection, ratings and the representative unchanged.
-- [ ] **Track progress.** Filter by unreviewed, reviewed, starred or fully rejected groups. Use existing marks and session state without a catalog database. Keep a direct frame jump for long bursts.
-- [ ] **Offer optional advance after keep.** In group Review, `K` keeps the focused shot and rejects the remaining group members across all pages. Advance only after success. Stay on the group and report partial failures.
+- [x] **Preview a burst by moving horizontally over its cover.** Show frame position and restore the cover on pointer exit. Request nearby thumbnails only, cancel stale work and avoid FullRes decoding or continuous idle redraws. Hovering must leave selection, ratings and the representative unchanged.
+- [x] **Track progress.** Filter by unreviewed, reviewed, starred or fully rejected groups. Use existing marks and session state without a catalog database. Keep a direct frame jump for long bursts.
+- [x] **Offer optional advance after keep.** In group Review, `K` keeps the focused shot and rejects the remaining group members across all pages. Advance only after success. Stay on the group and report partial failures.
 
 **Acceptance scenario.** With 1,000 groups, jump to a distant group, scrub a burst longer than four frames, compare, keep a frame on a later page and return. Verify the updated cover, group status, restored position and bounded thumbnail use. Repeat with keyboard navigation and change the threshold without rescanning.
 

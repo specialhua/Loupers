@@ -669,7 +669,8 @@ impl App {
                         .companions
                         .iter()
                         .any(|c| c.file_name().is_some_and(|n| changed_names.contains(n)))
-                    && !path_changed
+                    // Our lossless rendered-image writes already updated size and mtime.
+                    && (!path_changed || (!p.raw && self.review.take_write(j)))
                 {
                     reuse = Some(self.ids[j])
                 }
@@ -961,6 +962,9 @@ impl App {
                     frame.source,
                 );
                 self.pending.remove(&k);
+                if self.review.overview() {
+                    ctx.request_repaint();
+                }
                 return;
             }
         }
@@ -979,6 +983,9 @@ impl App {
         })
     }
     fn active_tile(&self, tiles: &[usize]) -> Option<usize> {
+        if self.review.overview() {
+            return None;
+        }
         if tiles.is_empty() {
             return self.quick.photo.or(self.selection.focus);
         }
@@ -1023,11 +1030,18 @@ impl App {
                     jobs.push((id, PREVIEW, Priority::Prefetch));
                 }
             }
-        } else if self.mode() == ViewMode::Grid {
+        } else if self.mode() == ViewMode::Grid || self.review.overview() {
             self.last_active_tile = None;
             self.full_deferred.clear();
             self.textures.release_full(&[]);
             self.debounce.retain(&[]);
+            if let Some(i) = self.review.scrub_detail() {
+                if self.textures.has((self.ids[i], THUMB))
+                    && !self.textures.has((self.ids[i], PREVIEW))
+                {
+                    jobs.push((i, DecodeTier::Preview1024, Priority::Preview));
+                }
+            }
         } else if !tiles.is_empty() {
             let active = self.active_tile(&tiles);
             let active_id = active.map(|i| self.ids[i]);
@@ -1128,7 +1142,12 @@ impl App {
                 .and_then(|pos| pos.checked_sub(1))
                 .map(|pos| self.ids[self.order[pos]]);
             self.textures.retain_previews(|id| {
-                if neighbor == Some(id) {
+                if neighbor == Some(id)
+                    || self
+                        .review
+                        .scrub_detail()
+                        .is_some_and(|i| self.ids[i] == id)
+                {
                     return true;
                 }
                 jobs.iter()
@@ -1174,7 +1193,8 @@ impl App {
     }
     fn drain(&mut self, ctx: &Context) {
         let tiles = self.tiles();
-        let grid_only = self.mode() == ViewMode::Grid && !self.quick.is_open();
+        let grid_only =
+            self.review.overview() || (self.mode() == ViewMode::Grid && !self.quick.is_open());
         let mut full: Vec<_> = if grid_only {
             vec![]
         } else if let Some(i) = self.quick.photo {
@@ -1216,6 +1236,14 @@ impl App {
             }
             let k = (j.id, j.tier);
             self.pending.remove(&k);
+            if j.tier == DecodeTier::Preview1024
+                && !self
+                    .review
+                    .scrub_detail()
+                    .is_some_and(|i| self.ids[i] == j.id)
+            {
+                continue;
+            }
             if grid_only && j.tier == PREVIEW {
                 if let Ok(frame) = r {
                     if !self.textures.has((j.id, THUMB)) {

@@ -57,6 +57,7 @@ pub struct Settings {
     #[serde(rename = "strip")]
     pub compact: bool,
     pub columns: usize,
+    pub burst_columns: usize,
     pub editor: Option<String>,
 }
 impl Default for Settings {
@@ -72,6 +73,7 @@ impl Default for Settings {
             last: Default::default(),
             compact: true,
             columns: 0,
+            burst_columns: 0,
             editor: None,
         }
     }

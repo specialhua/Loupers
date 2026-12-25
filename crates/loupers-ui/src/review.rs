@@ -1,6 +1,8 @@
 use super::*;
 use actions::Action;
 use burst::Graph;
+mod overview;
+use overview::{Board, Screen};
 
 #[derive(Clone, Copy)]
 pub struct Camera {
@@ -91,6 +93,7 @@ pub struct Review {
     page: usize,
     pct: u8,
     manual: bool,
+    board: Board,
 }
 impl Review {
     pub fn invalidate_similarity(&mut self) {
@@ -140,6 +143,12 @@ impl Review {
 }
 impl App {
     pub fn tiles(&self) -> Vec<usize> {
+        if self.review.overview() {
+            return vec![];
+        }
+        if self.review.previewing() {
+            return self.selection.focus.into_iter().collect();
+        }
         if self.mode() == ViewMode::Review {
             return self
                 .review
@@ -168,6 +177,10 @@ impl App {
         self.ctx.request_repaint()
     }
     pub fn group_step(&mut self, delta: isize) {
+        if self.review.burst() {
+            self.step_burst(delta);
+            return;
+        }
         let n = self.review.groups.len();
         if n == 0 {
             return;
@@ -198,6 +211,7 @@ impl App {
             self.review = Review {
                 open: true,
                 manual: true,
+                board: std::mem::take(&mut self.review.board),
                 graph: self.review.graph.take(),
                 groups: vec![ids],
                 ..Default::default()
@@ -210,22 +224,21 @@ impl App {
     fn regroup(&mut self, pct: u8) {
         self.close_quick_look();
         self.review.pct = pct;
-        let g = self.review.graph.as_ref().unwrap();
-        self.review.groups = g.groups(pct);
-        self.review.index = 0;
-        if self.review.groups.is_empty() {
-            self.status = self.lang().no_groups().into();
-            if self.review.open {
-                self.toggle_review()
-            }
-            return;
+        let was_open = self.review.burst();
+        let focus = self.selection.focus;
+        self.review.groups = self.review.graph.as_ref().unwrap().groups(pct);
+        if !was_open {
+            self.review.board.screen = Screen::Overview;
+            self.review.board.filter = Default::default();
         }
-        self.status.clear();
         self.review.open = true;
         self.review.manual = false;
-        self.set_page(0);
-        self.ctx
-            .send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        self.status.clear();
+        self.restore_group(focus);
+        if !was_open {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
     }
     pub fn poll_scan(&mut self) {
         let Some(scan) = &self.review.scan else {
@@ -271,6 +284,7 @@ impl App {
             let stop = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicU64::new(0));
             self.review = Review {
+                board: std::mem::take(&mut self.review.board),
                 scan: Some(Scan {
                     rx,
                     done: done.clone(),
@@ -320,15 +334,15 @@ impl App {
                     self.toggle_review();
                     return;
                 }
-                ui.strong(format!(
-                    "{} {} / {}  ·  {} {}",
-                    l.group(),
-                    self.review.index + 1,
-                    self.review.groups.len(),
-                    self.review.group().len(),
-                    l.photos()
-                ));
-                if !self.review.manual {
+                if self.review.manual {
+                    ui.strong(format!(
+                        "{} 1 / 1  ·  {} {}",
+                        l.group(),
+                        self.review.group().len(),
+                        l.photos()
+                    ));
+                } else {
+                    self.group_controls(ui);
                     ui.label(l.similarity());
                     self.thresholds(ui);
                     if !self.review.open {
@@ -351,19 +365,24 @@ impl App {
                 ui.colored_label(Palette::get(ctx).status_warn, &self.status);
             }
         });
-        if self.review.open {
+        if self.review.overview() {
+            self.draw_overview(ctx);
+        } else if self.review.open {
             TopBottomPanel::bottom("review-controls").show(ctx, |ui| {
                 if self.sheet.active() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
+                    if !self.review.manual {
+                        self.frame_jump(ui);
+                    }
                     self.sync_control(ui);
                     if icon(ui, Icon::Zoom, false, l.zoom()).clicked() {
                         self.act(Action::Zoom)
                     }
                     let p = self.review.page;
                     let n = self.review.group().len().div_ceil(4);
-                    if n > 1 {
+                    if n > 1 && !self.review.previewing() {
                         if icon(ui, Icon::Prev, false, l.previous()).clicked() {
                             self.set_page((p + n - 1) % n)
                         }
@@ -373,8 +392,17 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.review.previewing() {
+                            if ui.button(l.compare_group()).clicked() {
+                                self.show_screen(Screen::Compare);
+                            }
+                            return;
+                        }
                         if ui.button(l.keep()).clicked() {
                             self.act(Action::Keep)
+                        }
+                        if !self.review.manual {
+                            ui.checkbox(&mut self.review.board.advance, l.advance());
                         }
                     });
                 })

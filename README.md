@@ -97,6 +97,12 @@ Measured on Apple M4 (macOS) with the release `wgpu` build against a real Fujifi
 
 *On Windows and Linux, use `Ctrl` and `Alt` in place of `Cmd` and `Opt` (Trash/undo is currently macOS-only).*
 
+### Reviewing bursts
+
+Choose **Bursts** to scan the folder. Choose **Auto** or **1–5 columns** at the bottom. The app saves this setting independently of the preview strip. Move horizontally across a cover to see the frames. In 1–3 columns, pause on a frame for a sharper preview. Click the group number at the top to jump, or navigate with the arrow keys. Press `Space` for a single preview. Double-click or press `Enter` to compare. Within results, `G` switches between overview and comparison, `[` and `]` change groups, and `Esc` goes back one level.
+
+Click the frame number to jump across pages. **K** keeps the focused frame and rejects every other frame in the group, including other pages. Optional automatic advance waits for success. Rejects stay in memory unless **Save rejects in XMP (-1)** is enabled in a writable session. The overview uses current marks and session keeps to filter groups. Changing similarity reuses the scan.
+
 ## Build & Run
 
 ### Requirements
