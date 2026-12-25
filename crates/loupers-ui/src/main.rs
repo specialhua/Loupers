@@ -1002,6 +1002,20 @@ impl App {
             .or_else(|| tiles.first().copied())
     }
     fn plan(&mut self, ctx: &Context, visible: Vec<usize>, prefetch: Vec<usize>) {
+        let pressure = self.textures.full_bytes() > 0
+            || self.textures.uploading()
+            || Host
+                .process_rss_bytes()
+                .is_some_and(|rss| rss > 220_000_000);
+        self.plan_with_pressure(ctx, visible, prefetch, pressure)
+    }
+    fn plan_with_pressure(
+        &mut self,
+        ctx: &Context,
+        visible: Vec<usize>,
+        prefetch: Vec<usize>,
+        pressure: bool,
+    ) {
         let mut jobs = vec![];
         let tiles = self.tiles();
         let mut skip_thumb = HashSet::new();
@@ -1129,11 +1143,6 @@ impl App {
                 }
             }
         }
-        let pressure = self.textures.full_bytes() > 0
-            || self.textures.uploading()
-            || Host
-                .process_rss_bytes()
-                .is_some_and(|rss| rss > 220_000_000);
         if pressure {
             let neighbor = self
                 .quick
@@ -1810,11 +1819,17 @@ mod browsing_tests {
         a.zoom = 0.;
         let id = a.ids[0];
         a.textures.put(&ctx, (id, PREVIEW), [1, 1], &[255; 4]);
+        // Other tests share this process and may already have crossed the RSS threshold.
+        a.plan_with_pressure(&ctx, vec![0, 1], vec![2], true);
+        assert_eq!(
+            a.pending,
+            HashSet::from([(a.ids[0], THUMB), (a.ids[1], THUMB)])
+        );
         for count in [1, 2, 4] {
             a.selection.ids = (0..count).collect();
             assert_eq!(a.mode(), ViewMode::Grid);
             assert!(a.tiles().is_empty());
-            a.plan(&ctx, vec![0, 1], vec![2]);
+            a.plan_with_pressure(&ctx, vec![0, 1], vec![2], false);
             assert_eq!(a.pending.len(), 3);
             assert!(a.pending.iter().all(|&(_, tier)| tier == THUMB));
         }
